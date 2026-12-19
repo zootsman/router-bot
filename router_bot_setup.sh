@@ -1,7 +1,7 @@
 #!/bin/sh
 set -e
 
-SETUP_VERSION="0.0.10-18"
+SETUP_VERSION="0.0.10-20"
 VERSION_FILE="/opt/router_bot/VERSION"
 # Не допускаем параллельной записи файлов двумя установщиками.
 _RB_INSTALL_LOCK=/opt/tmp/routerbot-install.lock
@@ -94,7 +94,10 @@ if [ -n "$INSTALLED_VERSION" ]; then
             while [ "$_RETRY" -lt 3 ]; do
                 _RETRY=$((_RETRY+1))
                 printf "Версии совпадают. Переустановить? (y/N): "
-                read -r ANS
+                read -r ANS || {
+                    echo 'Отмена: подтверждение не получено.'
+                    exit 0
+                }
                 ANS=$(printf "%s" "$ANS" | sed 's/[^[:alnum:]]//g')
                 case "$ANS" in
                     y|Y) break ;;
@@ -111,7 +114,10 @@ if [ -n "$INSTALLED_VERSION" ]; then
             while [ "$_RETRY" -lt 3 ]; do
                 _RETRY=$((_RETRY+1))
                 printf "Установлена более новая версия. Продолжить? (y/N): "
-                read -r ANS
+                read -r ANS || {
+                    echo 'Отмена: подтверждение не получено.'
+                    exit 0
+                }
                 ANS=$(printf "%s" "$ANS" | sed 's/[^[:alnum:]]//g')
                 case "$ANS" in
                     y|Y) break ;;
@@ -178,9 +184,14 @@ _rb_extract_ndm_tg() {
        $3=="149.154.160.0" || $3=="149.154.160.0/20" ||
        $3=="91.108.4.0" || $3=="91.108.4.0/22") {print}'
 }
+_rb_read_ndm_tg() {
+    # Never infer a successful ndmc read from the last command of a pipeline.
+    /bin/ndmc -c 'show running-config' > "$1" 2>/dev/null &&
+        [ -s "$1" ] && _rb_extract_ndm_tg < "$1" > "$2"
+}
 _RB_NDM_SNAPSHOT_OK=no
-if [ -x /bin/ndmc ] && /bin/ndmc -c 'show running-config' > "$_RB_SAVE/ndm-full-before" 2>/dev/null; then
-    _rb_extract_ndm_tg < "$_RB_SAVE/ndm-full-before" > "$_RB_ROUTE_SNAPSHOT"
+if [ -x /bin/ndmc ] &&
+   _rb_read_ndm_tg "$_RB_SAVE/ndm-full-before" "$_RB_ROUTE_SNAPSHOT"; then
     _RB_NDM_SNAPSHOT_OK=yes
 fi
 if [ -f /opt/router_bot/data/telegram_ndm_owner ]; then
@@ -210,15 +221,19 @@ _rb_rollback() {
         return 0
     fi
     echo '❌ Router Bot: установка не завершена, восстанавливаю предыдущие файлы...'
-    if [ -f "$_RB_ROUTE_TXN_MARKER" ] && [ "$_RB_NDM_SNAPSHOT_OK" = yes ]; then
-        # Restore the previous exact Telegram NDM entries, but never touch a
-        # route whose interface differs from the selected Router Bot tunnel.
-        # All other prefixes and services are left completely untouched.
+    if [ -f "$_RB_ROUTE_TXN_MARKER" ] && [ -x /bin/ndmc ]; then
+        _rb_ndm_failed=no
+        _rb_changed=no
         _rb_current_ndm="$_RB_SAVE/telegram-ndm-current"
-        if /bin/ndmc -c 'show running-config' 2>/dev/null | _rb_extract_ndm_tg > "$_rb_current_ndm"; then
+        _rb_ndm_remove="$_RB_SAVE/telegram-ndm-remove"
+        if [ "$_RB_NDM_SNAPSHOT_OK" != yes ] ||
+           ! _rb_read_ndm_tg "$_RB_SAVE/ndm-full-current" "$_rb_current_ndm"; then
+            echo '  ⚠️ Нет подтверждённых снимков NDM; маршруты KeeneticOS не меняю'
+            _rb_ndm_failed=yes
+        else
             _rb_tun=$(cat "$_RB_ROUTE_TARGET" 2>/dev/null || true)
             if [ -z "$_rb_tun" ]; then
-                _rb_tun=$(sed -n "s/^VPN_IF='\\(.*\\)'/\\1/p" /opt/router_bot/config.env 2>/dev/null | head -1)
+                _rb_tun=$(sed -n "s/^VPN_IF='\(.*\)'/\1/p" /opt/router_bot/config.env 2>/dev/null | head -1)
             fi
             case "$_rb_tun" in
                 opkgtun[0-9]*) _rb_keen_if="OpkgTun${_rb_tun#opkgtun}" ;;
@@ -226,88 +241,220 @@ _rb_rollback() {
                 nwg[0-9]*) _rb_keen_if="Wireguard${_rb_tun#nwg}" ;;
                 *) _rb_keen_if='' ;;
             esac
-            _rb_changed=no
+
+            # Build the whole undo plan before any NDM write. Preserve competing
+            # routes instead of replacing them from an ambiguous snapshot.
+            : > "$_rb_ndm_remove" || _rb_ndm_failed=yes
             while IFS= read -r _rb_line; do
+                [ "$_rb_ndm_failed" = no ] || break
                 [ -n "$_rb_line" ] || continue
                 grep -Fxq "$_rb_line" "$_RB_ROUTE_SNAPSHOT" && continue
                 _rb_dst=$(printf '%s\n' "$_rb_line" | awk '{print $3}')
                 _rb_iface=$(printf '%s\n' "$_rb_line" | awk '{if ($4 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) print $5; else print $4}')
-                # Refuse deleting any route that is not provably bound to
-                # the interface the failed installer selected.
-                [ -n "$_rb_keen_if" ] && [ "$_rb_iface" = "$_rb_keen_if" ] || {
-                    echo "  ⚠️ Не трогаю неподтверждённый NDM-маршрут: $_rb_line"
-                    continue
-                }
+                if [ -z "$_rb_keen_if" ] || [ "$_rb_iface" != "$_rb_keen_if" ]; then
+                    echo '  ⚠️ Обнаружен новый неподтверждённый NDM-маршрут; NDM-откат остановлен'
+                    _rb_ndm_failed=yes
+                    break
+                fi
                 case "$_rb_dst" in
-                    149.154.166.110|149.154.166.110/32)
+                    149.154.166.110|149.154.166.110/32|149.154.160.0/20|91.108.4.0/22)
                         _rb_remove="no ip route $_rb_dst $_rb_iface" ;;
                     149.154.160.0|91.108.4.0)
                         _rb_mask=$(printf '%s\n' "$_rb_line" | awk '{print $4}')
                         _rb_remove="no ip route $_rb_dst $_rb_mask $_rb_iface" ;;
-                    149.154.160.0/20|91.108.4.0/22)
-                        _rb_remove="no ip route $_rb_dst $_rb_iface" ;;
-                    *) continue ;;
+                    *) _rb_ndm_failed=yes; break ;;
                 esac
-                /bin/ndmc -c "$_rb_remove" >/dev/null 2>&1 && _rb_changed=yes || \
-                    echo "  ⚠️ Не удалось отменить маршрут: $_rb_line"
+                printf '%s\n' "$_rb_remove" >> "$_rb_ndm_remove" || _rb_ndm_failed=yes
             done < "$_rb_current_ndm"
-            # Re-add only lines that actually existed when the install began.
-            # A route already present remains unmodified.
-            while IFS= read -r _rb_line; do
-                [ -n "$_rb_line" ] || continue
-                grep -Fxq "$_rb_line" "$_rb_current_ndm" && continue
-                /bin/ndmc -c "$_rb_line" >/dev/null 2>&1 && _rb_changed=yes || \
-                    echo "  ⚠️ Не удалось восстановить маршрут: $_rb_line"
-            done < "$_RB_ROUTE_SNAPSHOT"
-            if [ "$_rb_changed" = yes ]; then
-                /bin/ndmc -c 'system configuration save' >/dev/null 2>&1 || \
+
+            if [ "$_rb_ndm_failed" = no ]; then
+                while IFS= read -r _rb_remove; do
+                    if ! /bin/ndmc -c "$_rb_remove" >/dev/null 2>&1; then
+                        echo '  ⚠️ Не удалось отменить один из маршрутов Telegram'
+                        _rb_ndm_failed=yes
+                        break
+                    fi
+                    _rb_changed=yes
+                done < "$_rb_ndm_remove"
+                while IFS= read -r _rb_line; do
+                    [ "$_rb_ndm_failed" = no ] || break
+                    [ -n "$_rb_line" ] || continue
+                    grep -Fxq "$_rb_line" "$_rb_current_ndm" && continue
+                    if ! /bin/ndmc -c "$_rb_line" >/dev/null 2>&1; then
+                        echo '  ⚠️ Не удалось восстановить один из маршрутов Telegram'
+                        _rb_ndm_failed=yes
+                        break
+                    fi
+                    _rb_changed=yes
+                done < "$_RB_ROUTE_SNAPSHOT"
+            fi
+            if [ "$_rb_ndm_failed" = no ]; then
+                _rb_verified_ndm="$_RB_SAVE/telegram-ndm-verified"
+                if ! _rb_read_ndm_tg "$_RB_SAVE/ndm-full-verified" "$_rb_verified_ndm" ||
+                   ! LC_ALL=C sort "$_rb_verified_ndm" > "$_rb_verified_ndm.sorted" ||
+                   ! LC_ALL=C sort "$_RB_ROUTE_SNAPSHOT" > "$_RB_ROUTE_SNAPSHOT.sorted" ||
+                   ! cmp -s "$_rb_verified_ndm.sorted" "$_RB_ROUTE_SNAPSHOT.sorted"; then
+                    echo '  ⚠️ Не удалось подтвердить восстановление маршрутов KeeneticOS'
+                    _rb_ndm_failed=yes
+                elif [ "$_rb_changed" = yes ] &&
+                     ! /bin/ndmc -c 'system configuration save' >/dev/null 2>&1; then
                     echo '  ⚠️ Не удалось сохранить откат маршрутов KeeneticOS'
-                echo '  ↩ Выполнен откат известных маршрутов Telegram KeeneticOS'
+                    _rb_ndm_failed=yes
+                fi
             fi
         fi
-        if [ -f "$_RB_SAVE/telegram_ndm_owner.was_absent" ]; then
-            rm -f /opt/router_bot/data/telegram_ndm_owner
-        elif [ -f "$_RB_SAVE/telegram_ndm_owner.orig" ]; then
-            cp -p "$_RB_SAVE/telegram_ndm_owner.orig" /opt/router_bot/data/telegram_ndm_owner || true
+
+        if [ "$_rb_ndm_failed" = no ]; then
+            if [ -f "$_RB_SAVE/telegram_ndm_owner.was_absent" ]; then
+                rm -f /opt/router_bot/data/telegram_ndm_owner || _rb_ndm_failed=yes
+            elif [ -f "$_RB_SAVE/telegram_ndm_owner.orig" ]; then
+                cp -p "$_RB_SAVE/telegram_ndm_owner.orig" /opt/router_bot/data/telegram_ndm_owner ||
+                    _rb_ndm_failed=yes
+            else
+                _rb_ndm_failed=yes
+            fi
+        fi
+        if [ "$_rb_ndm_failed" = yes ]; then
+            _rb_keep_route_journal=yes
+            echo "  ⚠️ NDM-откат не подтверждён; журнал сохранён: $_RB_SAVE"
+        elif [ "$_rb_changed" = yes ]; then
+            echo '  ↩ Выполнен и сохранён откат известных маршрутов Telegram KeeneticOS'
         fi
     fi
-    if [ "$_RB_OLD_RUNNING" = yes ] && [ -x /opt/etc/init.d/S98routerbot ]; then
+    if { [ "$_RB_OLD_RUNNING" = yes ] || [ -f "${_RB_ROUTE_TXN_MARKER}.bot-start-attempted" ]; } &&
+       [ -x /opt/etc/init.d/S98routerbot ]; then
         /opt/etc/init.d/S98routerbot stop >/dev/null 2>&1 || true
+    fi
+    # Compensate known Linux writes BEFORE restoring the previous helper code.
+    if [ -f "${_RB_ROUTE_TXN_MARKER}.linux.json" ]; then
+        /opt/bin/python3 /opt/router_bot/core/tg_policy_txn.py rollback \
+            /opt/router_bot/data/telegram_policy_owner "${_RB_ROUTE_TXN_MARKER}.linux.json" || {
+            echo "  ⚠️ Linux-откат не завершён; журнал сохранён: $_RB_SAVE"
+            _rb_keep_route_journal=yes
+            # Keep the new rollback implementation alongside its journal.
+            for _rb_help in tg_policy_txn.py tg_pref_selector.py tg_pref_snapshot.py; do
+                cp -p "/opt/router_bot/core/$_rb_help" "$_RB_SAVE/" || true
+            done
+        }
     fi
     # Remove only owned executable/config files. NEVER touch data/, /opt/etc
     # of other programs, external module binaries or user files.
+    _rb_files_failed=no
     for _rb_file in $_RB_MANAGED; do
-        if [ -e "$_RB_SAVE$_rb_file" ]; then
-            rm -rf "$_rb_file"
-            mkdir -p "${_rb_file%/*}"
-            cp -Rp "$_RB_SAVE$_rb_file" "$_rb_file" || echo "WARNING: cannot restore $_rb_file"
+        if [ -e "$_RB_SAVE$_rb_file" ] || [ -L "$_RB_SAVE$_rb_file" ]; then
+            _rb_parent=${_rb_file%/*}
+            if ! mkdir -p "$_rb_parent" ||
+               ! _rb_stage=$(mktemp -d "$_rb_parent/.routerbot-restore.XXXXXX"); then
+                _rb_files_failed=yes
+                echo "  ⚠️ Не удалось подготовить восстановление: $_rb_file"
+                continue
+            fi
+            if ! cp -Rp "$_RB_SAVE$_rb_file" "$_rb_stage/original"; then
+                _rb_files_failed=yes
+                echo "  ⚠️ Не удалось скопировать резервную копию: $_rb_file"
+                rm -rf "$_rb_stage"
+                continue
+            fi
+            _rb_moved=no
+            if [ -e "$_rb_file" ] || [ -L "$_rb_file" ]; then
+                if ! mv "$_rb_file" "$_rb_stage/current"; then
+                    _rb_files_failed=yes
+                    echo "  ⚠️ Не удалось отложить текущий файл: $_rb_file"
+                    rm -rf "$_rb_stage"
+                    continue
+                fi
+                _rb_moved=yes
+            fi
+            if ! mv "$_rb_stage/original" "$_rb_file"; then
+                _rb_files_failed=yes
+                echo "  ⚠️ Не удалось поставить восстановленный файл: $_rb_file"
+                if [ "$_rb_moved" = yes ] && ! mv "$_rb_stage/current" "$_rb_file"; then
+                    echo "  ⚠️ Текущая копия оставлена в: $_rb_stage"
+                    continue
+                fi
+            fi
+            rm -rf "$_rb_stage" || echo "  ⚠️ Не удалось убрать временный каталог: $_rb_stage"
         else
             case "$_rb_file" in
                 /opt/router_bot/config.env|/opt/router_bot/config.env.bak)
                     # Preserve newly created user secrets instead of deleting.
                     : ;;
-                *) rm -rf "$_rb_file" ;;
+                *)
+                    if ! rm -rf "$_rb_file"; then
+                        _rb_files_failed=yes
+                        echo "  ⚠️ Не удалось удалить новый файл: $_rb_file"
+                    fi ;;
             esac
         fi
     done
+    if [ "$_rb_files_failed" = yes ]; then
+        _rb_keep_route_journal=yes
+    fi
+    # Restore only this bot's cron entries. Preserve unrelated edits made
+    # after the snapshot, including entries in a newly-created crontab.
+    _rb_cron_filter='{
+        ours=0
+        if ($0 !~ /^[[:space:]]*#/ && NF >= 6) {
+            if ($6 == "/opt/etc/init.d/S99routerbot_health") ours=1
+            if ($6 ~ /(^|\/)logrotate$/) {
+                for (i=7; i<=NF; i++) {
+                    if ($i == "/opt/etc/logrotate.d/router_bot") ours=1
+                }
+            }
+        }
+        if (ours == wanted) print
+    }'
     for _rb_file in $_RB_CRON_FILES; do
-        if [ -f "$_RB_SAVE$_rb_file" ]; then
-            mkdir -p "${_rb_file%/*}"
-            cp -p "$_RB_SAVE$_rb_file" "$_rb_file" || true
+        _rb_old_cron_file="$_RB_SAVE$_rb_file"
+        [ -f "$_rb_file" ] || continue
+        _rb_cron_tmp=$(mktemp "${_rb_file}.routerbot.XXXXXX") || continue
+        if cp -p "$_rb_file" "$_rb_cron_tmp" &&
+           awk -v wanted=0 "$_rb_cron_filter" "$_rb_file" > "$_rb_cron_tmp"; then
+            if [ -f "$_rb_old_cron_file" ] &&
+               ! awk -v wanted=1 "$_rb_cron_filter" "$_rb_old_cron_file" >> "$_rb_cron_tmp"; then
+                rm -f "$_rb_cron_tmp"
+                continue
+            fi
+            if [ ! -f "$_rb_old_cron_file" ] && [ ! -s "$_rb_cron_tmp" ]; then
+                rm -f "$_rb_file" "$_rb_cron_tmp"
+            else
+                mv -f "$_rb_cron_tmp" "$_rb_file" || rm -f "$_rb_cron_tmp"
+            fi
+        else
+            rm -f "$_rb_cron_tmp"
         fi
     done
-    if [ -f "$_RB_ROUTE_TXN_MARKER" ] && [ -f /opt/router_bot/config.env ] &&
+    if [ -f "${_RB_ROUTE_TXN_MARKER}.opkg-before" ] &&
+       [ -f "${_RB_ROUTE_TXN_MARKER}.opkg-after" ]; then
+        if cmp -s /opt/etc/opkg.conf "${_RB_ROUTE_TXN_MARKER}.opkg-after"; then
+            _rb_opkg_tmp=$(mktemp /opt/etc/opkg.conf.routerbot.XXXXXX) || _rb_opkg_tmp=''
+            if [ -z "$_rb_opkg_tmp" ] ||
+               ! cp -p "${_RB_ROUTE_TXN_MARKER}.opkg-before" "$_rb_opkg_tmp" ||
+               ! mv -f "$_rb_opkg_tmp" /opt/etc/opkg.conf; then
+                [ -z "$_rb_opkg_tmp" ] || rm -f "$_rb_opkg_tmp"
+                _rb_keep_route_journal=yes
+                echo "⚠️ Не удалось восстановить зеркало Entware; журнал сохранён: $_RB_SAVE"
+            fi
+        fi
+    fi
+    if [ "$_rb_files_failed" = no ] &&
+       [ -f "$_RB_ROUTE_TXN_MARKER" ] && [ -f /opt/router_bot/config.env ] &&
        [ -x /opt/router_bot/telegram_routes_persist.sh ]; then
         # After restoring the old config, put its *owned* Linux policy table
         # back on the previous interface. Do not modify HydraRoute rules.
         /opt/router_bot/telegram_routes_persist.sh repair >/dev/null 2>&1 || \
             echo '  ⚠️ Старую Linux-маршрутизацию не удалось восстановить автоматически'
     fi
-    if [ "$_RB_OLD_RUNNING" = yes ] && [ -x /opt/etc/init.d/S98routerbot ]; then
-        /opt/etc/init.d/S98routerbot start >/dev/null 2>&1 || true
+    if [ "$_rb_files_failed" = no ]; then
+        if [ "$_RB_OLD_RUNNING" = yes ] && [ -x /opt/etc/init.d/S98routerbot ]; then
+            /opt/etc/init.d/S98routerbot start >/dev/null 2>&1 || true
+        fi
+        echo 'Предыдущие файлы Router Bot восстановлены. Пакеты Entware не удалялись.'
+    else
+        echo "  ❌ Файлы Router Bot восстановлены не полностью; резервная копия сохранена: $_RB_SAVE"
+        echo '  ⚠️ Бот не перезапущен, восстановление маршрутов по старой конфигурации пропущено.'
     fi
-    echo 'Предыдущие файлы Router Bot восстановлены. Пакеты Entware не удалялись.'
-    rm -rf "$_RB_SAVE"
+    [ "${_rb_keep_route_journal:-no}" = yes ] || rm -rf "$_RB_SAVE"
     return "$_rb_rc"
 }
 _rb_finish() {
@@ -700,10 +847,11 @@ from core.config import load_config, get as cfg
 from core.utils import (
     check_mirrors, get_current_mirror, apply_mirror, get_entware_mirrors,
     build_mirrors_text, build_mirrors_kb,
-    set_last_msg, get_last_msg, show_card, notify_cleanup,
-    ui_edit_or_send,
+    set_last_msg, get_last_msg, show_card, notify_cleanup, send_command_card, protect_chat_card,
+    ui_edit_or_send, reap_notif_write_temps,
 )
 from core.router import ModuleRouter
+from core.card_cleanup import cleanup_retry_delay
 
 log = logging.getLogger(__name__)
 
@@ -1143,32 +1291,17 @@ async def _on_modules_cancel(q, ctx):
 
 
 async def _cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    # A /start command must open a VISIBLE fresh menu at the end of the chat.
-    # Reusing show_card() edits the old message and can silently return when
-    # Telegram says "message is not modified", making /start appear broken.
-    log.info('/start received; opening a fresh main menu')
     router = ctx.application.bot_data['router']
     ctx.application.bot_data['_active_module'] = None
     for mod in router.all():
-        if hasattr(mod, 'on_leave'):
+        if getattr(mod, 'name', None) != 'ssh_control' and hasattr(mod, 'on_leave'):
             try:
                 await mod.on_leave()
             except Exception as e:
                 log.warning('on_leave %s failed: %s', mod.name, e)
     text, kb = await _build_main_menu(router)
-    chat_id = update.effective_chat.id
-    previous_id = get_last_msg(chat_id)
-    message = await ctx.bot.send_message(
-        chat_id=chat_id, text=text, parse_mode='HTML', reply_markup=kb,
-    )
-    set_last_msg(chat_id, message.message_id)
-    log.info('/start main menu sent successfully')
-    # Keep one active menu. Failure to delete a stale/older card is harmless.
-    if previous_id and previous_id != message.message_id:
-        try:
-            await ctx.bot.delete_message(chat_id=chat_id, message_id=previous_id)
-        except Exception as e:
-            log.debug('Could not delete preceding main menu: %s', e)
+    await send_command_card(ctx, update.effective_chat.id, text, reply_markup=kb,
+                            remember=True)
 
 
 async def _cmd_restart(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1176,8 +1309,7 @@ async def _cmd_restart(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton('\u2705 Перезапустить', callback_data='router:restart_confirm')],
         [InlineKeyboardButton('\u274c Отмена', callback_data='router:main')],
     ])
-    await update.message.reply_text(
-        '\U0001f504 <b>Перезапустить Router Bot?</b>\n\n'
+    await send_command_card(ctx, update.effective_chat.id, '\U0001f504 <b>Перезапустить Router Bot?</b>\n\n'
         'Бот будет недоступен 5–10 секунд.',
         parse_mode='HTML',
         reply_markup=kb,
@@ -1189,8 +1321,7 @@ async def _cmd_reboot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton('\u2705 Перезагрузить', callback_data='router:reboot_confirm')],
         [InlineKeyboardButton('\u274c Отмена', callback_data='router:main')],
     ])
-    await update.message.reply_text(
-        '\U0001f504 <b>Перезагрузить роутер?</b>\n\n'
+    await send_command_card(ctx, update.effective_chat.id, '\U0001f504 <b>Перезагрузить роутер?</b>\n\n'
         '⚠️ Роутер будет недоступен 1–3 минуты.\n'
         'Бот вернётся автоматически после загрузки.',
         parse_mode='HTML',
@@ -1218,6 +1349,11 @@ async def _do_reboot_confirm(q, ctx):
         log.info('Reboot scheduled (3s delay)')
     except Exception as e:
         log.exception('Reboot failed: %s', e)
+        try:
+            await safe_query_edit_text(q, '❌ Не удалось запустить перезагрузку роутера.',
+                                       parse_mode='HTML')
+        except Exception:
+            pass
 
 
 async def _do_restart_confirm(q, ctx):
@@ -1242,6 +1378,11 @@ async def _do_restart_confirm(q, ctx):
         log.info('Restart scheduled (3s delay)')
     except Exception as e:
         log.exception('Restart scheduling failed: %s', e)
+        try:
+            await safe_query_edit_text(q, '❌ Не удалось запустить перезапуск бота.',
+                                       parse_mode='HTML')
+        except Exception:
+            pass
 
 
 async def _cmd_mirrors(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1252,7 +1393,7 @@ async def _cmd_mirrors(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kb = build_mirrors_kb(results)
     chat_id = update.effective_chat.id
     last_id = get_last_msg(chat_id)
-    new_id = await ui_edit_or_send(ctx.bot, chat_id, last_id, text, kb)
+    new_id = await ui_edit_or_send(ctx.bot, chat_id, last_id, text, kb, keep_menu=True)
     set_last_msg(chat_id, new_id)
 
 
@@ -1262,7 +1403,7 @@ async def _cmd_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     last_id = get_last_msg(chat_id)
     async def _edit(text, kb=None):
         nonlocal last_id
-        last_id = await ui_edit_or_send(ctx.bot, chat_id, last_id, text, kb)
+        last_id = await ui_edit_or_send(ctx.bot, chat_id, last_id, text, kb, keep_menu=True)
         set_last_msg(chat_id, last_id)
     current = _read_current_version()
     try:
@@ -1461,7 +1602,7 @@ async def _cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     router = ctx.application.bot_data['router']
     ctx.application.bot_data['_active_module'] = None
     for mod in router.all():
-        if hasattr(mod, 'on_leave'):
+        if getattr(mod, 'name', None) != 'ssh_control' and hasattr(mod, 'on_leave'):
             try:
                 await mod.on_leave()
             except Exception as e:
@@ -1508,13 +1649,15 @@ async def _on_router_main(query, ctx):
             raise
 
 
-async def _activate_module(router, ctx, target_name):
+async def _activate_module(router, ctx, target_name, *, keep_ssh=False):
     """Close previous module input before switching the active UI flow."""
     previous = ctx.application.bot_data.get('_active_module')
     if previous == target_name:
         return
     if previous:
         old_module = router.get(previous)
+        if keep_ssh and previous == 'ssh_control' and getattr(old_module, 'state', 'idle') != 'idle':
+            return
         if old_module and hasattr(old_module, 'on_leave'):
             try:
                 await old_module.on_leave()
@@ -1538,7 +1681,7 @@ def _register_module_open_handler(app, mod, cmd_name):
     async def _open(update, ctx, _mod=mod):
         try:
             await _activate_module(ctx.application.bot_data['router'], ctx,
-                                   _mod.name)
+                                   _mod.name, keep_ssh=True)
             if hasattr(_mod, 'send_card_message'):
                 await _mod.send_card_message(update, ctx)
             else:
@@ -1682,14 +1825,71 @@ async def post_stop(app):
 
 
 
+_NOTIF_SWEEP_PERIOD = 24 * 60 * 60
+_NOTIF_SWEEP_STAMP = '/opt/router_bot/data/system/notification-sweep.last'
+
+
+def _read_notif_sweep():
+    try:
+        with open(_NOTIF_SWEEP_STAMP, encoding='ascii') as f:
+            stamp = int(f.read().strip())
+        return stamp if stamp >= 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _save_notif_sweep(stamp):
+    from pathlib import Path
+    from tempfile import NamedTemporaryFile
+    path = Path(_NOTIF_SWEEP_STAMP)
+    pending = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(mode='w', encoding='ascii', dir=path.parent,
+                                prefix='.notification-sweep-', delete=False) as f:
+            pending = f.name
+            f.write(str(stamp) + '\n')
+        os.replace(pending, path)
+    except OSError as e:
+        log.warning('Could not save daily notification sweep: %s', e)
+    finally:
+        if pending is not None:
+            try:
+                os.unlink(pending)
+            except OSError:
+                pass
+
+
 async def _notif_cleanup_loop(app):
+    # Stay in the existing bot-owned background task and preserve its startup delay.
     await asyncio.sleep(300)
+    last = _read_notif_sweep()
     while True:
-        try:
-            await notify_cleanup(app.bot, older_than_hours=24)
-        except Exception as e:
-            log.debug('notif cleanup loop failed: %s', e)
-        await asyncio.sleep(3600)
+        now = int(time.time())
+        if last is not None and last <= now < last + _NOTIF_SWEEP_PERIOD:
+            # Periodically re-evaluate the wall clock without making API calls.
+            await asyncio.sleep(min(3600, last + _NOTIF_SWEEP_PERIOD - now))
+            continue
+        # A Telegram retry is part of this same sweep. Keep its original age
+        # boundary and do not leave a completed stamp while it is paused.
+        cutoff = now - _NOTIF_SWEEP_PERIOD
+        while True:
+            delay = cleanup_retry_delay()
+            if delay:
+                await asyncio.sleep(delay)
+                continue
+            try:
+                await notify_cleanup(app.bot, cutoff_ts=cutoff)
+            except Exception as e:
+                log.debug('Daily notification cleanup failed: %s', e)
+                break
+            if not cleanup_retry_delay():
+                break
+        # Other temporary failures stay in the registry for the next sweep.
+        # An interrupted task does not write a stamp.
+        last = now
+        _save_notif_sweep(last)
+
 
 def main():
     logging.basicConfig(
@@ -1715,6 +1915,7 @@ def main():
         instance_lock.close()
         raise SystemExit(75)  # EX_TEMPFAIL: tell wrapper not to retry
 
+    reap_notif_write_temps()
     load_config()
 
     # Проверяем именно DNS + TLS/SNI + доверие к сертификату api.telegram.org.
@@ -1824,6 +2025,11 @@ def main():
         q = update.callback_query
         # Delete old notifications separately; never block navigation on API deletes.
         if q.message:
+            # Unknown or module callbacks can promote a menu to a form or
+            # a terminal. Protect it before dispatch, not after its first edit.
+            if not (q.data == 'router:main' or (q.data or '').startswith('router:cat:')):
+                if not protect_chat_card(update.effective_chat.id, q.message.message_id):
+                    return await safe_query_answer(q, 'Не могу сохранить эту карточку. Откройте меню командой.', show_alert=True)
             app.create_task(_cleanup_callback(update.effective_chat.id, q.message.message_id))
         if q.data.startswith('router:cat:'):
             cat_name = q.data[len('router:cat:'):]
@@ -1983,6 +2189,33 @@ mkdir -p '/opt/router_bot/core'
 echo "  → /opt/router_bot/core/rb"
 cat > '/opt/router_bot/core/rb' << 'RB_CORE_RB_EOF'
 #!/bin/sh
+# Standalone BusyBox ash can dispatch its own ip applet before consulting
+# PATH. Resolve the real external executable and invoke its absolute path,
+# as Python's routing transaction does. No shell applet may substitute for it.
+rb_route_ip() {
+    for _rb_ip_external in /opt/sbin/ip /opt/bin/ip; do
+        if [ -f "$_rb_ip_external" ] && [ -x "$_rb_ip_external" ]; then
+            "$_rb_ip_external" "$@"
+            return $?
+        fi
+    done
+    _rb_ip_path=$PATH:
+    while [ -n "$_rb_ip_path" ]; do
+        _rb_ip_dir=${_rb_ip_path%%:*}
+        _rb_ip_path=${_rb_ip_path#*:}
+        case "$_rb_ip_dir" in
+            /*)
+                if [ -f "$_rb_ip_dir/ip" ] && [ -x "$_rb_ip_dir/ip" ]; then
+                    "$_rb_ip_dir/ip" "$@"
+                    return $?
+                fi
+                ;;
+        esac
+    done
+    echo 'Router Bot: ip executable not found on absolute PATH' >&2
+    return 127
+}
+
 # rb — Router Bot helper. Управление ботом из терминала.
 # Установлен в /opt/bin/rb. Исходник: /opt/router_bot/core/rb
 
@@ -2081,7 +2314,7 @@ do_status() {
     fi
 
     echo "  Telegram-маршруты:"
-    R=$(ip rule show 2>/dev/null | grep "$_RB_ROUTE_TABLE")
+    R=$(rb_route_ip rule show 2>/dev/null | grep "$_RB_ROUTE_TABLE")
     if [ -n "$R" ]; then
         echo "$R" | sed 's/^/    /'
     else
@@ -2284,18 +2517,11 @@ PYEOF
     _ci_poll="$_RB_CI_VAL"
     case "$_ci_poll" in
         ''|*[!0-9]*) _ci_poll=5 ;;
+        *[1-9]*) ;;
+        *) _ci_poll=5 ;;
     esac
 
-    # --- 5. HEARTBEAT_INTERVAL ---
-    if ! _rb_ci_ask "  Heartbeat, сек (0 = выкл)" "3600"; then
-        _abort; return 1
-    fi
-    _ci_hb="$_RB_CI_VAL"
-    case "$_ci_hb" in
-        ''|*[!0-9]*) _ci_hb=3600 ;;
-    esac
-
-    # --- 6. VENDOR_LOOKUP ---
+    # --- 5. VENDOR_LOOKUP ---
     if ! _rb_ci_ask "  Искать вендора по MAC (on/off)" "on"; then
         _abort; return 1
     fi
@@ -2305,21 +2531,21 @@ PYEOF
         *) _ci_vendor=on ;;
     esac
 
-    # --- 7. Автоопределение сети ---
+    # --- 6. Автоопределение сети ---
     echo ""
     echo "  Определяю параметры сети..."
-    _ci_wan_if=$(ip route show default 2>/dev/null | awk '{
+    _ci_wan_if=$(rb_route_ip route show default 2>/dev/null | awk '{
         for(i=1;i<=NF;i++) if ($i=="dev") iface=$(i+1);
         if (iface !~ /^(opkgtun|tun|wg|tap|ppp)/) { print iface; exit }
     }')
     [ -z "$_ci_wan_if" ] && _ci_wan_if="eth3"
-    _ci_wan_src=$(ip -4 -o addr show dev "$_ci_wan_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
-    _ci_route_table=$(ip rule show 2>/dev/null | awk -v src="$_ci_wan_src" '
+    _ci_wan_src=$(rb_route_ip -4 -o addr show dev "$_ci_wan_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+    _ci_route_table=$(rb_route_ip rule show 2>/dev/null | awk -v src="$_ci_wan_src" '
         $0 ~ "from " src " " { for(i=1;i<=NF;i++) if($i=="lookup") { print $(i+1); exit } }')
     [ -z "$_ci_route_table" ] && _ci_route_table="16385"
     echo "    WAN: $_ci_wan_if ($_ci_wan_src) → table $_ci_route_table"
 
-    # --- 8. VPN ---
+    # --- 7. VPN ---
     _ci_use_vpn="no"
     _ci_vpn_if=""
     _ci_vpn_src=""
@@ -2332,7 +2558,7 @@ PYEOF
         read _r
         case "$_r" in
             y|Y)
-                _tuns=$(ip -o link show 2>/dev/null | sed 's/@[^ :]*//g' | \
+                _tuns=$(rb_route_ip -o link show 2>/dev/null | sed 's/@[^ :]*//g' | \
                     awk -F': ' '$2 ~ /^(opkgtun[0-9]+|opkgtap[0-9]+|nwg[0-9]+|awg[0-9]+|wg[0-9]+|ovpn[0-9]+|tun[0-9]+|tap[0-9]+|l2tp[0-9]+|pptp[0-9]+|sstp[0-9]+)$/ { print $2 }')
                 if [ -z "$_tuns" ]; then
                     echo "  Туннели не найдены — VPN не настроен"
@@ -2342,8 +2568,8 @@ PYEOF
                     for _t in $_tuns; do
                         _n=$((_n+1))
                         _tuns_list="$_tuns_list $_t"
-                        _tip=$(ip -4 -o addr show dev "$_t" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
-                        if ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+                        _tip=$(rb_route_ip -4 -o addr show dev "$_t" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+                        if rb_route_ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
                             echo "    $_n) $_t  ${_tip:-no-IP}  [UP]"
                         else
                             echo "    $_n) $_t  ${_tip:-no-IP}  [DOWN]"
@@ -2366,7 +2592,7 @@ PYEOF
                             ;;
                     esac
                     if [ -n "$_ci_vpn_if" ]; then
-                        _ci_vpn_src=$(ip -4 -o addr show dev "$_ci_vpn_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+                        _ci_vpn_src=$(rb_route_ip -4 -o addr show dev "$_ci_vpn_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
                         _ci_use_vpn="yes"
                         echo "  Выбран: $_ci_vpn_if ($_ci_vpn_src)"
                     fi
@@ -2388,7 +2614,6 @@ PYEOF
     echo "  TG_CHAT_ID:          $_ci_chat"
     echo "  ENABLED_MODULES:     $_ci_mods"
     echo "  POLL_INTERVAL:       $_ci_poll"
-    echo "  HEARTBEAT_INTERVAL:  $_ci_hb"
     echo "  VENDOR_LOOKUP:       $_ci_vendor"
     echo "  WAN_IF / WAN_SRC:    $_ci_wan_if / $_ci_wan_src"
     echo "  ROUTE_TABLE:         $_ci_route_table"
@@ -2425,7 +2650,6 @@ PYEOF
         echo "ENABLED_MODULES='$_ci_mods'"
         echo ""
         echo "POLL_INTERVAL=$_ci_poll"
-        echo "HEARTBEAT_INTERVAL=$_ci_hb"
         echo "VENDOR_LOOKUP=$_ci_vendor"
         echo "NDMC_PATH=/bin/ndmc"
         echo ""
@@ -2501,7 +2725,7 @@ do_config_tun() {
     # --- Список туннелей ---
     echo ""
     echo "  Сканирую туннели..."
-    _tuns=$(ip -o link show 2>/dev/null | sed 's/@[^ :]*//g' | \
+    _tuns=$(rb_route_ip -o link show 2>/dev/null | sed 's/@[^ :]*//g' | \
         awk -F': ' '$2 ~ /^(opkgtun[0-9]+|opkgtap[0-9]+|nwg[0-9]+|awg[0-9]+|wg[0-9]+|ovpn[0-9]+|tun[0-9]+|tap[0-9]+|l2tp[0-9]+|pptp[0-9]+|sstp[0-9]+)$/ { print $2 }')
 
     if [ -z "$_tuns" ]; then
@@ -2514,28 +2738,28 @@ do_config_tun() {
     _n=0
     _first_up=""
     for _t in $_tuns; do
-        if ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+        if rb_route_ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
             _n=$((_n+1))
             _all_tuns="$_all_tuns $_t"
             [ -z "$_first_up" ] && _first_up="$_t"
-            _tip=$(ip -4 -o addr show dev "$_t" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+            _tip=$(rb_route_ip -4 -o addr show dev "$_t" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
             _mark=""
             [ "$_t" = "$_cur_vpn_if" ] && _mark=" ← текущий"
             echo "    $_n) $_t  ${_tip:-no-IP}  [UP]$_mark"
         fi
     done
     for _t in $_tuns; do
-        if ! ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+        if ! rb_route_ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
             _n=$((_n+1))
             _all_tuns="$_all_tuns $_t"
-            _tip=$(ip -4 -o addr show dev "$_t" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+            _tip=$(rb_route_ip -4 -o addr show dev "$_t" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
             echo "    $_n) $_t  ${_tip:-no-IP}  [DOWN]"
         fi
     done
     echo ""
 
     if [ -n "$_cur_vpn_if" ] &&
-       ip -o link show dev "$_cur_vpn_if" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+       rb_route_ip -o link show dev "$_cur_vpn_if" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
         case " $_all_tuns " in *" $_cur_vpn_if "*) _first_up="$_cur_vpn_if" ;; esac
     fi
     _new_vpn_if=""
@@ -2580,7 +2804,7 @@ do_config_tun() {
     fi
 
     # Предупреждение, если DOWN
-    if ! ip -o link show dev "$_new_vpn_if" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+    if ! rb_route_ip -o link show dev "$_new_vpn_if" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
         echo "  ⚠️  Туннель $_new_vpn_if в состоянии DOWN"
         printf "  Продолжить с ним? (y/N): "
         read _c
@@ -2590,7 +2814,7 @@ do_config_tun() {
         fi
     fi
 
-    _new_vpn_src=$(ip -4 -o addr show dev "$_new_vpn_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+    _new_vpn_src=$(rb_route_ip -4 -o addr show dev "$_new_vpn_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
     if [ -z "$_new_vpn_src" ]; then
         printf "  Введите IP туннеля %s: " "$_new_vpn_if"
         read _new_vpn_src
@@ -2652,7 +2876,7 @@ do_config_tun() {
         _rb_tun_ok=yes
     fi
     if [ "$_rb_tun_ok" = yes ]; then
-        _live=$(ip -4 route get 149.154.166.110 2>/dev/null | head -1)
+        _live=$(rb_route_ip -4 route get 149.154.166.110 2>/dev/null | head -1)
         case " $_live " in *" dev $_new_vpn_if "*) : ;; *) _rb_tun_ok=no ;; esac
         if [ "$_rb_tun_ok" = yes ]; then
             /opt/bin/curl -4 -sfSI --connect-timeout 7 --max-time 12 \
@@ -2896,13 +3120,13 @@ do_routes() {
         grep -E '^ip route (91\.108\.4\.0|149\.154\.160\.0|149\.154\.166\.110)' || true
     echo ""
     echo "  === ip rule (table $_RB_ROUTE_TABLE) ==="
-    ip rule show 2>/dev/null | grep "$_RB_ROUTE_TABLE" || echo "  (пусто)"
+    rb_route_ip rule show 2>/dev/null | grep "$_RB_ROUTE_TABLE" || echo "  (пусто)"
     echo ""
     echo "  === ip route (table $_RB_ROUTE_TABLE) ==="
-    ip route show table $_RB_ROUTE_TABLE 2>/dev/null || echo "  (пусто)"
+    rb_route_ip route show table $_RB_ROUTE_TABLE 2>/dev/null || echo "  (пусто)"
     echo ""
     echo "  === route get 149.154.166.110 ==="
-    ip route get 149.154.166.110 2>/dev/null
+    rb_route_ip route get 149.154.166.110 2>/dev/null
     echo ""
 }
 
@@ -2983,10 +3207,10 @@ case "$1" in
         CODE=$(/opt/bin/curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 "https://api.telegram.org/bot${TOKEN}/getMe")
         echo "HTTP $CODE"
         printf "  4. Маршрут к TG: "
-        ip route get 149.154.166.110 2>/dev/null | head -1
+        rb_route_ip route get 149.154.166.110 2>/dev/null | head -1
         echo ""
         echo "  5. ip rule (table $_RB_ROUTE_TABLE):"
-        ip rule show | grep "$_RB_ROUTE_TABLE" | sed 's/^/     /' || echo "     (пусто)"
+        rb_route_ip rule show | grep "$_RB_ROUTE_TABLE" | sed 's/^/     /' || echo "     (пусто)"
         echo ""
         ;;
 
@@ -3157,6 +3381,663 @@ class ModuleRouter:
 RB_CORE_ROUTER_PY_EOF
 mkdir -p '/opt/router_bot/core'
 echo "  → /opt/router_bot/core/utils.py"
+cat > '/opt/router_bot/core/tg_pref_selector.py' << 'RB_LOCAL_TG_PREF_SELECTOR_PY_EOF'
+"""Read-only IPv4 Telegram policy priority selector; no system calls."""
+from collections import Counter
+from ipaddress import IPv4Network
+import re
+
+NETS = tuple(map(IPv4Network, ("149.154.166.110/32", "149.154.160.0/20", "91.108.4.0/22")))
+TABLE = "22097"
+FLOOR = 2000
+CEILING = 2152  # retain the v18 ordering before its documented source-policy range
+PRIORITY = re.compile(r"([0-9]+):\s+(.+)")
+LOOKUP = re.compile(r"from all(?: to (\S+))? lookup ([a-zA-Z0-9_.-]+)")
+
+
+def net(s):
+    return IPv4Network("0.0.0.0/0" if s in ("all", "default") else s, strict=False)
+
+
+def destinations(text):
+    """Parse only the leading route type and destination of each ip -4 row."""
+    for line in text.splitlines():
+        p = line.split()
+        if not p:
+            continue
+        if p[0] in ("unicast", "local", "broadcast", "blackhole", "unreachable",
+                    "prohibit", "throw", "multicast", "nat", "anycast"):
+            p = p[1:]
+        if not p:
+            raise ValueError("unrecognized table route")
+        yield net(p[0])
+
+
+def rules_from(text):
+    rules = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        m = PRIORITY.fullmatch(line.strip())
+        if not m:
+            raise ValueError("unrecognized IPv4 policy rule")
+        p, body = int(m[1]), " ".join(m[2].split())
+        rules.append((p, body, LOOKUP.fullmatch(body)))
+    if not rules:
+        raise ValueError("empty IPv4 policy snapshot")
+    return rules
+
+
+def choose(rules_text, table_reader, *, owned_base=None):
+    """Return a free/reusable base, or fail closed.
+
+    The caller supplies trustworthy IPv4 snapshots and a validated owner
+    marker, and must recheck immediately before any separate transaction.
+    Marked flows retain the preexisting rule precedence.
+    """
+    rules = rules_from(rules_text)
+    used = Counter(p for p, _, _ in rules)
+    owned = set()
+    floor = max([FLOOR] + [p + 1 for p, body, _ in rules if "fwmark" in body.split()])
+    ceiling = min([CEILING] + [
+        p for p, body, _ in rules
+        if p >= FLOOR and body.startswith("from ") and not body.startswith("from all ")
+        and "fwmark" not in body.split()
+    ])
+    if owned_base is not None and (type(owned_base) is not int or not FLOOR <= owned_base <= CEILING-3):
+        raise ValueError("invalid saved Telegram priority")
+    table_routes = list(destinations(table_reader(TABLE)))
+    if table_routes and (owned_base is None or any(n not in NETS for n in table_routes)
+                         or len(table_routes) != len(set(table_routes))):
+        raise ValueError("Telegram table is not exclusively owned")
+
+    for p, body, m in rules:
+        words = body.split()
+        targets = {words[i+1] for i in range(len(words)-1)
+                   if words[i] in ("lookup", "table")}
+        if TABLE not in targets:
+            continue
+        if (owned_base is None or not owned_base <= p < owned_base+3 or used[p] != 1
+                or m is None or m[1] is None or m[2] != TABLE
+                or net(m[1]) != NETS[p-owned_base]):
+            raise ValueError("foreign or ambiguous reference to Telegram table")
+        owned.add(p)
+
+    candidates = range(floor, ceiling-2) if owned_base is None else (owned_base,)
+    candidate = next((p for p in candidates if floor <= p and p + 2 < ceiling
+                      and all(x not in used or x in owned for x in range(p,p+3))), None)
+    if candidate is None:
+        raise ValueError("no free contiguous Telegram priority block")
+
+    snapshots = {}
+    for p, body, m in sorted(rules, key=lambda row: row[0]):
+        if p >= candidate:
+            break
+        if "fwmark" in body.split() and body.startswith(("from all fwmark ", "from all to ")):
+            # Only actual marked selectors may be intentionally left ahead.
+            mark = re.fullmatch(
+                r"from all(?: to \S+)? fwmark (0x[0-9a-fA-F]+)(?:/(0x[0-9a-fA-F]+))?"
+                r" (?:lookup [a-zA-Z0-9_.-]+|blackhole)", body
+            )
+            # Zero-mark and zero-mask selectors can match unmarked commands.
+            if mark and (int(mark[1], 16) & int(mark[2] or "0xffffffff", 16)) != 0:
+                continue
+        if not m:
+            raise ValueError(f"unmodeled earlier IPv4 policy at {p}")
+        dest = net(m[1] or "all")
+        relevant = [n for n in NETS if n.overlaps(dest)]
+        if not relevant:
+            continue
+        if m[2] not in snapshots:
+            snapshots[m[2]] = tuple(destinations(table_reader(m[2])))
+        if any(route.overlaps(n) and route.overlaps(dest)
+               for n in relevant for route in snapshots[m[2]]):
+            raise ValueError(f"earlier IPv4 policy can intercept Telegram at {p}")
+    return candidate
+RB_LOCAL_TG_PREF_SELECTOR_PY_EOF
+
+cat > '/opt/router_bot/core/tg_pref_snapshot.py' << 'RB_LOCAL_TG_PREF_SNAPSHOT_PY_EOF'
+"""Read-only iproute2 adapter around the local Telegram priority selector."""
+import os
+from pathlib import Path
+import os
+import re
+import shutil
+import subprocess
+import sys
+from tg_pref_selector import NETS, net, choose
+
+
+def read_owner_state(path):
+    try:
+        lines = Path(path).read_text(encoding="ascii").splitlines()
+    except FileNotFoundError:
+        return None, {}
+    if lines == ["routerbot-telegram-policy-v1"]:
+        return 2000, {}
+    if len(lines) >= 2 and re.fullmatch(r"[1-9][0-9]{0,4}",lines[1]):
+        if len(lines) == 2 and lines[0] == "routerbot-telegram-policy-v2":
+            return int(lines[1]), {}
+        if 3 <= len(lines) <= 5 and lines[0] == "routerbot-telegram-policy-v3":
+            routes = {}
+            for row in lines[2:]:
+                row = " ".join(row.split())
+                match = re.fullmatch(r"(\S+) dev [a-zA-Z0-9_.:-]{1,15}(?: scope link)? src [\d.]+", row)
+                if not match:
+                    break
+                prefix = net(match[1])
+                if prefix not in NETS or prefix in routes:
+                    break
+                routes[prefix] = row
+            else:
+                return int(lines[1]), routes
+    raise ValueError("unrecognized Telegram policy owner marker")
+
+
+def read_owner(path):
+    return read_owner_state(path)[0]
+
+def routing_ip():
+    for path in ("/opt/sbin/ip", "/opt/bin/ip"):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return shutil.which("ip") or "ip"
+
+
+def read_current(owner_path, ip=None):
+    if ip is None:
+        ip=routing_ip()
+    def snapshot(*args, accept_absent=False):
+        result = subprocess.run([ip,"-4",*args],capture_output=True,
+                                text=True,timeout=5,env=dict(os.environ,LC_ALL="C"))
+        if result.returncode == 0:
+            return result.stdout
+        if accept_absent and not result.stdout.strip():
+            errors = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+            if errors in (["Error: ipv4: FIB table does not exist.", "Dump terminated"],
+                          ["RTNETLINK answers: No such file or directory", "Dump terminated"]):
+                return ""
+        raise ValueError("failed to read IPv4 policy snapshot")
+
+    owner = read_owner(owner_path)
+    return choose(snapshot("rule","show"),lambda name: snapshot(
+        "route","show","table",name,accept_absent=(name=="22097")),owned_base=owner)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: tg_pref_snapshot.py OWNER_MARKER")
+    try:
+        print(read_current(sys.argv[1]))
+    except (ValueError,OSError,subprocess.TimeoutExpired) as exc:
+        sys.exit(str(exc))
+RB_LOCAL_TG_PREF_SNAPSHOT_PY_EOF
+
+cat > '/opt/router_bot/core/tg_policy_txn.py' << 'RB_LOCAL_TG_POLICY_TXN_PY_EOF'
+"""Router Bot local candidate: IPv4 policy transaction. Never invoked on a live router in tests."""
+from contextlib import contextmanager
+import fcntl
+from ipaddress import IPv4Address
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+from tg_pref_selector import NETS, TABLE, choose, net, rules_from
+from tg_pref_snapshot import read_owner, read_owner_state, routing_ip
+
+ABSENT = (["Error: ipv4: FIB table does not exist.", "Dump terminated"],
+          ["RTNETLINK answers: No such file or directory", "Dump terminated"])
+
+
+def atomic(path, text):
+    fd, temp = tempfile.mkstemp(prefix=path.name+".", dir=path.parent)
+    try:
+        with os.fdopen(fd,"w") as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp,path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def run_ip(*args):
+    p = subprocess.run([routing_ip(),"-4",*args],capture_output=True,timeout=5,text=True,
+                       env=dict(os.environ,LC_ALL="C"))
+    if p.returncode and not (args==("route","show","table",TABLE)
+                             and not p.stdout.strip() and p.stderr.strip().splitlines() in ABSENT):
+        raise ValueError(f"IPv4 {' '.join(args[:2])} failed")
+    return p.stdout
+
+
+def row_matches(row, prefix):
+    fields = row.split()
+    if not fields:
+        return False
+    if fields[0] in ("unicast","local","broadcast","blackhole","unreachable","prohibit","throw"):
+        fields = fields[1:]
+    try:
+        return bool(fields) and net(fields[0])==prefix
+    except ValueError:
+        return False
+
+
+def tunnel_tuple(row):
+    # The helper only creates simple IPv4 dev/src link routes in its own table.
+    # Refuse to overwrite routes with additional behavior or unrecognized fields.
+    match = re.fullmatch(r"(\S+) dev ([\w.:-]+)(?: scope link)? src ([\d.]+)",row)
+    if not match:
+        raise ValueError("unexpected route attributes in owned Telegram table")
+    return match[2],str(IPv4Address(match[3]))
+
+
+class Transaction:
+    def __init__(self, owner, journal=None, ip=run_ip):
+        self.owner=Path(owner)
+        self.journal=Path(journal) if journal else None
+        self.ip=ip
+        self.undo=[]
+        if self.journal and self.journal.exists():
+            self.undo=json.loads(self.journal.read_text())
+
+    @contextmanager
+    def locked(self):
+        self.owner.parent.mkdir(parents=True,exist_ok=True)
+        with open(self.owner.with_suffix(".lock"),"a") as f:
+            fcntl.flock(f,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+
+    def snapshot(self):
+        return self.ip("rule","show")
+
+    def table(self,name):
+        return self.ip("route","show","table",name)
+
+    def plan(self, owner=None, prospective=False):
+        if not prospective:
+            owner=read_owner(self.owner)
+        return choose(self.snapshot(),self.table,owned_base=owner)
+
+    def rule_rows(self,p):
+        return [(body,m) for pref,body,m in rules_from(self.snapshot()) if pref==p]
+
+    def exact_rule(self,p,prefix):
+        rows=self.rule_rows(p)
+        if not rows:
+            return False
+        if len(rows)!=1 or rows[0][1] is None:
+            raise ValueError("occupied or ambiguous rule priority")
+        m=rows[0][1]
+        if m[1] is None or net(m[1])!=prefix or m[2]!=TABLE:
+            raise ValueError("occupied or ambiguous rule priority")
+        return True
+
+    def route_rows(self,table,prefix):
+        return [" ".join(r.split()) for r in self.table(table).splitlines() if row_matches(r,prefix)]
+
+    def record(self, action):
+        self.undo.append(action)
+        self.save_journal()
+
+    def save_journal(self):
+        if self.journal:
+            if self.undo:
+                atomic(self.journal,json.dumps(self.undo,separators=(",",":"))+"\n")
+            else:
+                self.journal.unlink(missing_ok=True)
+
+    def write_route(self,prefix,table,new,old):
+        if not new:
+            if old:
+                self.ip("route","del",str(prefix),"dev",old[0],"src",old[1],"table",table)
+        else:
+            self.ip("route","replace" if old else "add",str(prefix),
+                    "dev",new[0],"src",new[1],"table",table)
+
+    def write_rule(self,p,prefix,add):
+        self.ip("rule","add" if add else "del","pref",str(p),"to",str(prefix),"lookup",TABLE)
+
+    def owner_text(self):
+        return self.owner.read_text() if self.owner.exists() else None
+
+    def write_owner(self,text):
+        if text is None:
+            self.owner.unlink(missing_ok=True)
+        else:
+            atomic(self.owner,text)
+
+    def rollback(self,start=0):
+        """Undo only verified writes, in reverse order; retain failed entries."""
+        for i in range(len(self.undo)-1,start-1,-1):
+            entry=self.undo[i]
+            kind=entry[0]
+            if kind=="rule":
+                _,p,name,was_added=entry
+                prefix=net(name)
+                actual=self.exact_rule(p,prefix)
+                if actual==was_added:
+                    self.write_rule(p,prefix,not was_added)
+            elif kind=="route":
+                _,table,name,old,new=entry
+                prefix=net(name)
+                old=tuple(old) if old else None
+                new=tuple(new) if new else None
+                rows=self.route_rows(table,prefix)
+                if len(rows)>1:
+                    raise ValueError("ambiguous route during rollback")
+                current=tunnel_tuple(rows[0]) if rows else None
+                if current==new:
+                    self.write_route(prefix,table,old,new)
+                elif current!=old:
+                    raise ValueError("route changed independently during rollback")
+            elif kind=="owner":
+                _,old,new=entry
+                if self.owner_text()==new:
+                    self.write_owner(old)
+                elif self.owner_text()!=old:
+                    raise ValueError("policy owner changed independently during rollback")
+            else:
+                raise ValueError("unknown transaction operation")
+            del self.undo[i]
+            self.save_journal()
+
+    def apply(self,dev,src):
+        if not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,15}",dev):
+            raise ValueError("invalid selected interface")
+        wanted=(dev,str(IPv4Address(src)))
+        with self.locked():
+            base=self.plan()
+            marker=self.owner_text()
+            _, prior_main=read_owner_state(self.owner)
+            main_owned={}
+            start=len(self.undo)
+            try:
+                for prefix in NETS:
+                    # Re-evaluate the exact prospective block to catch movement
+                    # after preflight, without adopting a foreign selection.
+                    if self.plan(base,prospective=True)!=base:
+                        raise ValueError("selected priority block changed")
+                    rows=self.route_rows(TABLE,prefix)
+                    if len(rows)>1:
+                        raise ValueError("multiple routes for the same Telegram prefix")
+                    old=tunnel_tuple(rows[0]) if rows else None
+                    if old!=wanted:
+                        self.write_route(prefix,TABLE,wanted,old)
+                        self.record(["route",TABLE,str(prefix),old,wanted])
+                for i,prefix in enumerate(NETS):
+                    self.plan(base,prospective=True)
+                    p=base+i
+                    if not self.exact_rule(p,prefix):
+                        self.write_rule(p,prefix,True)
+                        self.record(["rule",p,str(prefix),True])
+                    if not self.exact_rule(p,prefix):
+                        raise ValueError("policy rule not visible after apply")
+                # Keep the original fallback without replacing seeded main routes.
+                for prefix in NETS:
+                    rows=self.route_rows("main",prefix)
+                    if not rows:
+                        self.write_route(prefix,"main",wanted,None)
+                        self.record(["route","main",str(prefix),None,wanted])
+                        rows=self.route_rows("main",prefix)
+                        if len(rows)!=1 or tunnel_tuple(rows[0])!=wanted:
+                            raise ValueError("created main route not uniquely visible")
+                        main_owned[prefix]=rows[0]
+                    elif rows==[prior_main.get(prefix)]:
+                        main_owned[prefix]=rows[0]
+                self.plan(base,prospective=True)
+                for target in ("149.154.166.110","149.154.160.1","91.108.4.1"):
+                    reply=self.ip("route","get",target).splitlines()
+                    words=reply[0].split() if reply else []
+                    if ("dev" not in words or words.index("dev")+1>=len(words)
+                            or words[words.index("dev")+1]!=dev
+                            or "table" not in words or words.index("table")+1>=len(words)
+                            or words[words.index("table")+1]!=TABLE):
+                        raise ValueError("effective Telegram route is not on selected interface and table")
+                version=3 if main_owned else 2
+                new=f"routerbot-telegram-policy-v{version}\n{base}\n"
+                new+="".join(row+"\n" for row in main_owned.values())
+                if marker!=new:
+                    self.write_owner(new)
+                    self.record(["owner",marker,new])
+                return base
+            except Exception:
+                self.rollback(start)
+                raise
+
+    def disable(self):
+        with self.locked():
+            base, main_owned=read_owner_state(self.owner)
+            if base is None:
+                return
+            marker=self.owner_text()
+            # Cleanup needs structural ownership, not a routable policy.
+            # Keep all occupants of our slots and references to our table;
+            # ignore unrelated earlier/later precedence only during disable.
+            relevant=[f"{p}: {body}" for p,body,_ in rules_from(self.snapshot())
+                      if base<=p<base+3 or re.search(rf"(?:^|\s)(?:lookup|table) {TABLE}(?:\s|$)",body)]
+            choose("\n".join(relevant+["32766: from all lookup main"]),self.table,owned_base=base)
+            start=len(self.undo)
+            try:
+                for i,prefix in enumerate(NETS):
+                    p=base+i
+                    if self.exact_rule(p,prefix):
+                        self.write_rule(p,prefix,False)
+                        self.record(["rule",p,str(prefix),False])
+                    rows=self.route_rows(TABLE,prefix)
+                    if len(rows)>1:
+                        raise ValueError("multiple routes for the same Telegram prefix")
+                    if rows:
+                        old=tunnel_tuple(rows[0])
+                        self.write_route(prefix,TABLE,None,old)
+                        self.record(["route",TABLE,str(prefix),old,None])
+                for prefix,row in main_owned.items():
+                    rows=self.route_rows("main",prefix)
+                    if rows!=[row]:
+                        # Missing or modified ownership evidence: leave it alone.
+                        continue
+                    old=tunnel_tuple(row)
+                    self.write_route(prefix,"main",None,old)
+                    self.record(["route","main",str(prefix),old,None])
+                self.write_owner(None)
+                self.record(["owner",marker,None])
+            except Exception:
+                self.rollback(start)
+                raise
+
+
+if __name__=="__main__":
+    if len(sys.argv)<4:
+        sys.exit("usage: tg_policy_txn.py ACTION OWNER JOURNAL [DEV SOURCE]")
+    action, owner, journal, *args=sys.argv[1:]
+    try:
+        txn=Transaction(owner,journal or None)
+        if action=="plan" and not args:
+            print(txn.plan())
+        elif action=="apply" and len(args)==2:
+            print(txn.apply(*args))
+        elif action=="disable" and not args:
+            txn.disable()
+        elif action=="rollback" and journal and not args:
+            with txn.locked():
+                txn.rollback()
+        else:
+            raise ValueError("unknown Telegram policy action")
+    except (ValueError,OSError,subprocess.TimeoutExpired) as exc:
+        sys.exit(str(exc))
+RB_LOCAL_TG_POLICY_TXN_PY_EOF
+
+cat > '/opt/router_bot/core/card_cleanup.py' << 'RB_LOCAL_CARD_CLEANUP_PY_EOF'
+"""Registry for explicitly disposable Telegram menu cards, not functional UI."""
+import json
+import logging
+import os
+import tempfile
+from pathlib import Path
+from threading import RLock
+from time import monotonic
+
+from telegram import InlineKeyboardMarkup
+from telegram.error import BadRequest, RetryAfter, TelegramError
+
+MENU_DIR = Path('/opt/router_bot/data/system/disposable_menus')
+COMPACT_TEXT = '· Устаревшая карточка'
+_LOCK = RLock()
+_DISPOSING = set()
+_RETRY_AT = 0.0
+log = logging.getLogger(__name__)
+
+
+def cleanup_retry_delay():
+    return max(0.0, _RETRY_AT - monotonic())
+
+
+def cleanup_can_request():
+    return cleanup_retry_delay() == 0
+
+
+def _defer_cleanup(error):
+    global _RETRY_AT
+    seconds = error.retry_after
+    if hasattr(seconds, 'total_seconds'):
+        seconds = seconds.total_seconds()
+    _RETRY_AT = max(_RETRY_AT, monotonic() + max(1.0, seconds))
+
+
+def _load(path):
+    try:
+        values = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return set()
+    if not isinstance(values, list) or not all(type(v) is int and v > 0 for v in values):
+        raise ValueError('invalid disposable menu registry')
+    return set(values)
+
+
+def _path(chat_id):
+    return MENU_DIR / (str(int(chat_id)) + '.json')
+
+
+def _change(chat_id, message_id, add):
+    path = _path(chat_id)
+    try:
+        with _LOCK:
+            ids = _load(path)
+            if (message_id in ids) == add:
+                return True
+            if add:
+                ids.add(message_id)
+            else:
+                ids.discard(message_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp = tempfile.mkstemp(prefix='.menus-', dir=path.parent)
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as out:
+                    json.dump(sorted(ids), out)
+                os.replace(temp, path)
+            finally:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+    except (OSError, ValueError):
+        log.warning('Could not update disposable menu registry')
+        return False
+    return True
+
+
+def track_menu(chat_id, message_id):
+    """Mark a bot-created menu known to be disposable."""
+    message_id = int(message_id)
+    return message_id > 0 and _change(chat_id, message_id, True)
+
+
+def protect_card(chat_id, message_id):
+    """Unmark a card before turning it into any long-lived functional display."""
+    message_id = int(message_id)
+    with _LOCK:
+        return (message_id > 0 and (int(chat_id), message_id) not in _DISPOSING
+                and _change(chat_id, message_id, False))
+
+
+async def remove_or_compact(bot, chat_id, message_id, *, still_disposable=lambda: True):
+    """Reserve this card during Telegram I/O; functional callers must use a new card."""
+    key = (int(chat_id), int(message_id))
+    with _LOCK:
+        if not cleanup_can_request() or key in _DISPOSING or not still_disposable():
+            return False
+        _DISPOSING.add(key)
+    try:
+        return await _remove_reserved(bot, chat_id, message_id, still_disposable)
+    finally:
+        with _LOCK:
+            _DISPOSING.discard(key)
+
+
+async def _remove_reserved(bot, chat_id, message_id, still_disposable):
+    """True only if the card is gone or neutralized; False means keep tracking."""
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+        return True
+    except BadRequest as error:
+        detail = str(error).lower()
+        if 'message to delete not found' in detail:
+            return True
+        if not any(flag in detail for flag in (
+                "message can't be deleted", 'message can not be deleted',
+                'message is too old', 'message_delete_forbidden')):
+            return False
+    except RetryAfter as error:
+        _defer_cleanup(error)
+        return False
+    except TelegramError:
+        return False
+
+    if not cleanup_can_request() or not still_disposable():
+        return False
+    try:
+        await bot.edit_message_text(chat_id=chat_id, message_id=message_id,
+                                    text=COMPACT_TEXT, reply_markup=InlineKeyboardMarkup([], api_kwargs={'inline_keyboard': []}))
+    except BadRequest as error:
+        detail = str(error).lower()
+        return any(flag in detail for flag in (
+            'message is not modified', 'message to edit not found'))
+    except RetryAfter as error:
+        _defer_cleanup(error)
+        return False
+    except TelegramError:
+        return False
+    return True
+
+
+async def cleanup_cards(bot, chat_id, *, before_id, exclude_msg_id=None):
+    """Clean old tracked cards in just this chat, using a strict ID cutoff."""
+    path = _path(chat_id)
+    before_id = int(before_id)
+    excluded = None if exclude_msg_id is None else int(exclude_msg_id)
+    try:
+        with _LOCK:
+            candidates = sorted(i for i in _load(path) if i < before_id and i != excluded)
+    except (OSError, ValueError):
+        log.warning('Skipping cleanup of unavailable disposable menu registry')
+        return 0
+    removed = 0
+    for message_id in candidates:
+        if not cleanup_can_request():
+            break
+        def still_disposable():
+            try:
+                with _LOCK:
+                    return message_id in _load(path)
+            except (OSError, ValueError):
+                return False
+        if await remove_or_compact(bot, int(chat_id), message_id, still_disposable=still_disposable):
+            protect_card(chat_id, message_id)  # rereads latest state, never saves a stale snapshot
+            removed += 1
+    return removed
+RB_LOCAL_CARD_CLEANUP_PY_EOF
 cat > '/opt/router_bot/core/utils.py' << 'RB_CORE_UTILS_PY_EOF'
 """Общие утилиты для всех модулей."""
 import json
@@ -3281,12 +4162,67 @@ def build_uninstall_menu(targets, opts, title, always_msg, prefix):
     return '\n'.join(lines), InlineKeyboardMarkup(kb_rows)
 
 
+def staged_shell_install(url, *, workdir=None):
+    """Build a setup command without running a partial or empty download."""
+    import shlex
+    cd = f'cd {shlex.quote(workdir)} || exit $?; ' if workdir else ''
+    return (
+        '( _rb_vendor=$(mktemp "${TMPDIR:-/tmp}/rb-vendor.XXXXXX") || exit $?; '
+        'trap \'rm -f "$_rb_vendor"\' 0; '
+        'trap \'exit 129\' HUP; trap \'exit 130\' INT; trap \'exit 143\' TERM; '
+        f'curl -fsSL {shlex.quote(url)} -o "$_rb_vendor" || exit $?; '
+        '[ -s "$_rb_vendor" ] || { echo "Empty installer download" >&2; exit 1; }; '
+        'sh -n "$_rb_vendor" || exit $?; '
+        'case "$_rb_vendor" in /*) ;; *) _rb_vendor="$PWD/$_rb_vendor";; esac; '
+        + cd + 'sh "$_rb_vendor" )'
+    )
+
+
+def confirmed_opkg_remove_batch(*packages):
+    """Preserve one opkg transaction over the installed subset."""
+    import shlex
+    names = " ".join(shlex.quote(name) for name in packages)
+    lookup = 'awk -v p="$_rb_pkg" \'$1 == p { found=1 } END { print found+0 }\''
+    return (
+        'set --; _rb_installed=$(opkg list-installed) || exit $?; '
+        f'for _rb_pkg in {names}; do '
+        f'_rb_present=$(printf "%s\\n" "$_rb_installed" | {lookup}) || exit $?; '
+        'if [ "$_rb_present" = 1 ]; then set -- "$@" "$_rb_pkg"; fi; done; '
+        'if [ "$#" -gt 0 ]; then '
+        'opkg remove "$@" 2>&1 || exit $?; '
+        '_rb_remaining=$(opkg list-installed) || exit $?; '
+        'for _rb_pkg do '
+        f'_rb_present=$(printf "%s\\n" "$_rb_remaining" | {lookup}) || exit $?; '
+        'if [ "$_rb_present" = 1 ]; then '
+        'printf "%s: package is still installed\\n" "$_rb_pkg" >&2; exit 1; fi; done; '
+        'else printf "%s\\n" "Selected packages are already absent"; fi'
+    )
+
+
+def confirmed_opkg_remove(*packages):
+    """Build removal for fixed package names; any real failure stops cleanup."""
+    import shlex
+    names = " ".join(shlex.quote(name) for name in packages)
+    return (
+        f'for _rb_pkg in {names}; do '
+        '_rb_installed=$(opkg list-installed) || exit $?; '
+        '_rb_present=$(printf "%s\\n" "$_rb_installed" | awk -v p="$_rb_pkg" \'$1 == p { found=1 } END { print found+0 }\') || exit $?; '
+        'if [ "$_rb_present" = 1 ]; then '
+        'opkg remove "$_rb_pkg" 2>&1 || exit $?; '
+        '_rb_remaining=$(opkg list-installed) || exit $?; '
+        '_rb_present=$(printf "%s\\n" "$_rb_remaining" | awk -v p="$_rb_pkg" \'$1 == p { found=1 } END { print found+0 }\') || exit $?; '
+        'if [ "$_rb_present" = 1 ]; then '
+        'printf "%s: package is still installed\\n" "$_rb_pkg" >&2; exit 1; fi; '
+        'else printf "%s: package already absent\\n" "$_rb_pkg"; fi; done'
+    )
+
+
 def collect_uninstall_cmd(targets, opts, base_cmd):
     """Собирает shell-команду из base_cmd + выбранных таргетов.
     Каждая команда обёрнута в echo, чтобы лог был читаемым."""
     parts = []
     if base_cmd:
-        parts.append(f"echo '▸ Базовое удаление...' ; {base_cmd}")
+        parts.append(f"echo '▸ Базовое удаление...' ; ( {base_cmd}\n) || exit $?")
     for t in targets:
         k = t['key']
         if opts.get(k, False):
@@ -3294,7 +4230,7 @@ def collect_uninstall_cmd(targets, opts, base_cmd):
             desc = t.get('desc', k)
             if cmd:
                 safe_desc = desc.replace("'", "'\\''")
-                parts.append(f"echo '' ; echo '▸ {safe_desc}' ; {cmd}")
+                parts.append(f"echo '' ; echo '▸ {safe_desc}' ; ( {cmd}\n) || exit $?")
     parts.append("echo '' ; echo 'Готово.'")
     return ' ; '.join(parts)
 
@@ -3398,10 +4334,38 @@ MIRROR_BASES = [
 _MIRROR_BASES = MIRROR_BASES
 
 
-def _valid_entware_arch(value):
-    import re
-    return bool(value and re.fullmatch(r'[A-Za-z0-9_.+-]+', value)
-                and '-' in value and value != 'all')
+_ENTWARE_ABI_FEEDS = {'aarch64': 'aarch64-k3.10',
+ 'aarch64-3.10': 'aarch64-k3.10',
+ 'aarch64-k3.10': 'aarch64-k3.10',
+ 'amd64': 'x64-k3.2',
+ 'armv5-3.2': 'armv5sf-k3.2',
+ 'armv5sf-3.2': 'armv5sf-k3.2',
+ 'armv5sf-k3.2': 'armv5sf-k3.2',
+ 'armv7': 'armv7sf-k3.2',
+ 'armv7-3.2': 'armv7sf-k3.2',
+ 'armv7l': 'armv7sf-k3.2',
+ 'armv7sf-2.6': 'armv7sf-k2.6',
+ 'armv7sf-3.2': 'armv7sf-k3.2',
+ 'armv7sf-k2.6': 'armv7sf-k2.6',
+ 'armv7sf-k3.2': 'armv7sf-k3.2',
+ 'mips': 'mipssf-k3.4',
+ 'mips-3.4': 'mipssf-k3.4',
+ 'mipsel': 'mipselsf-k3.4',
+ 'mipsel-3.4': 'mipselsf-k3.4',
+ 'mipselsf-3.4': 'mipselsf-k3.4',
+ 'mipselsf-k3.4': 'mipselsf-k3.4',
+ 'mipssf-3.4': 'mipssf-k3.4',
+ 'mipssf-k3.4': 'mipssf-k3.4',
+ 'x64': 'x64-k3.2',
+ 'x64-3.2': 'x64-k3.2',
+ 'x64-k3.2': 'x64-k3.2',
+ 'x86-2.6': 'x86-k2.6',
+ 'x86-64': 'x64-k3.2',
+ 'x86-k2.6': 'x86-k2.6',
+ 'x86_64': 'x64-k3.2'}
+
+def _entware_feed_name(value):
+    return _ENTWARE_ABI_FEEDS.get(value.strip().removesuffix('_kn'), '')
 
 
 def _configured_entware_urls():
@@ -3425,84 +4389,54 @@ def _arch_from_url(url):
     parts = [p for p in url.rstrip('/').split('/') if p]
     if parts and parts[-1].lower() == 'keenetic':
         parts.pop()
-    if not parts or not _valid_entware_arch(parts[-1]):
+    return _entware_feed_name(parts[-1]) if parts else ''
+
+
+def detect_entware_arch(*, required_aliases=()) -> str:
+    """Match the feed and top-priority opkg ABI; optional aliases require explicit evidence."""
+    feeds = {_arch_from_url(url) for name, url in _configured_entware_urls() if name == 'entware'} - {''}
+    if len(feeds) > 1:
         return ''
-    raw = parts[-1]
-    # Старые opkg-имена нормализуем в имена каталогов актуальных Entware feeds.
-    aliases = {
-        'aarch64-3.10': 'aarch64-k3.10',
-        'mipselsf-3.4': 'mipselsf-k3.4',
-        'mipssf-3.4': 'mipssf-k3.4',
-        'armv5sf-3.2': 'armv5sf-k3.2',
-        'armv7sf-3.2': 'armv7sf-k3.2',
-        'x64-3.2': 'x64-k3.2',
-    }
-    return aliases.get(raw, raw)
-
-
-def detect_entware_arch() -> str:
-    """Определяет архитектуру по активному Entware feed, затем по opkg."""
-    for name, url in _configured_entware_urls():
-        if name == 'entware':
-            arch = _arch_from_url(url)
-            if arch:
-                return arch
-
-    # opkg arch-теги не всегда совпадают с именами каталогов репозитория.
-    # Используем только явно известные соответствия.
-    mapping = {
-        'aarch64-3.10': 'aarch64-k3.10',
-        'aarch64-k3.10': 'aarch64-k3.10',
-        'mipselsf-3.4': 'mipselsf-k3.4',
-        'mipselsf-k3.4': 'mipselsf-k3.4',
-        'mipssf-3.4': 'mipssf-k3.4',
-        'mipssf-k3.4': 'mipssf-k3.4',
-        'armv5sf-3.2': 'armv5sf-k3.2',
-        'armv5sf-k3.2': 'armv5sf-k3.2',
-        'armv7sf-3.2': 'armv7sf-k3.2',
-        'armv7sf-k3.2': 'armv7sf-k3.2',
-        'x64-3.2': 'x64-k3.2',
-        'x64-k3.2': 'x64-k3.2',
-    }
+    source = next(iter(feeds), '')
+    candidates = []
     try:
-        r = _sp.run(['opkg', 'print-architecture'], capture_output=True,
-                    text=True, timeout=5)
-        candidates = []
-        for line in (r.stdout or '').splitlines():
-            parts = line.split()
-            if len(parts) >= 3 and parts[0] == 'arch':
-                try:
-                    priority = int(parts[2])
-                except ValueError:
-                    continue
-                if parts[1] in mapping:
-                    candidates.append((priority, mapping[parts[1]]))
-        if candidates:
-            return max(candidates)[1]
+        r = _sp.run(['opkg', 'print-architecture'], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            for line in (r.stdout or '').splitlines():
+                p = line.split()
+                if len(p) >= 3 and p[0] == 'arch' and p[1] not in ('all','noarch') and p[2].isascii() and p[2].isdigit():
+                    candidates.append((int(p[2]), _entware_feed_name(p[1]), p[1]))
     except Exception:
         pass
-
-    # Последний безопасный fallback: Architecture из control-файлов установленных пакетов.
-    # Не угадываем архитектуру по uname, чтобы не сформировать заведомо неверный URL.
-    try:
-        for pattern in ('/opt/lib/opkg/info/*.control', '/opt/var/lib/opkg/info/*.control'):
-            for control_path in _glob.glob(pattern):
-                try:
-                    with open(control_path) as f:
-                        for line in f:
-                            if not line.startswith('Architecture:'):
-                                continue
-                            raw_arch = line.split(':', 1)[1].strip()
-                            if not raw_arch or raw_arch == 'all' or raw_arch.endswith('_kn'):
-                                continue
-                            normalized = mapping.get(raw_arch) or _arch_from_url('/' + raw_arch)
-                            if normalized:
-                                return normalized
-                except Exception:
-                    continue
-    except Exception:
-        pass
-    return ''
+    if candidates:
+        highest = max(p for p, _, _ in candidates)
+        choices = {arch for p, arch, _ in candidates if p == highest}
+        if len(choices) != 1 or '' in choices:
+            return ''
+        abi = next(iter(choices))
+        if required_aliases and not any(p == highest and raw in required_aliases
+                                        for p, _, raw in candidates):
+            return ''
+        return abi if not source or source == abi else ''
+    if required_aliases:
+        return ''
+    if source:
+        return source
+    # Installed metadata is a last resort; do not guess from CPU family.
+    installed = set()
+    for pattern in ('/opt/lib/opkg/info/*.control', '/opt/var/lib/opkg/info/*.control'):
+        for p in _glob.glob(pattern):
+            try:
+                with open(p) as f:
+                    for line in f:
+                        if line.startswith('Architecture:'):
+                            abi = _entware_feed_name(line.split(':', 1)[1])
+                            if abi:
+                                installed.add(abi)
+                            break
+            except OSError:
+                continue
+    return next(iter(installed)) if len(installed) == 1 else ''
 
 
 # Базовые URL зеркал без архитектуры. Для проверки к каждому добавляется
@@ -3667,14 +4601,6 @@ def apply_mirror(new_base):
     except Exception as e:
         return False, f'Ошибка чтения: {e}'
 
-    aliases = {
-        'aarch64-3.10': 'aarch64-k3.10',
-        'mipselsf-3.4': 'mipselsf-k3.4',
-        'mipssf-3.4': 'mipssf-k3.4',
-        'armv5sf-3.2': 'armv5sf-k3.2',
-        'armv7sf-3.2': 'armv7sf-k3.2',
-        'x64-3.2': 'x64-k3.2',
-    }
     changed = 0
     new_lines = []
 
@@ -3694,7 +4620,7 @@ def apply_mirror(new_base):
                     segments = [part for part in old_url.split('/') if part]
                     arch_index = -1
                     for j, segment in enumerate(segments):
-                        normalized = aliases.get(segment, segment)
+                        normalized = _entware_feed_name(segment)
                         if normalized == arch:
                             arch_index = j
                             break
@@ -3802,7 +4728,7 @@ def build_mirrors_kb(results):
 # ================== Универсальный edit-or-send ==================
 
 async def ui_edit_or_send(bot, chat_id, message_id, text, kb=None,
-                          parse_mode='HTML'):
+                          parse_mode='HTML', *, keep_menu=False):
     """Редактирует сообщение, если message_id задан и edit удался.
     Иначе шлёт новое. Возвращает message_id актуального сообщения.
 
@@ -3815,6 +4741,8 @@ async def ui_edit_or_send(bot, chat_id, message_id, text, kb=None,
     import logging as _log
     _l = _log.getLogger(__name__)
 
+    if message_id and not keep_menu and not protect_chat_card(chat_id, message_id):
+        message_id = None
     if message_id:
         try:
             await bot.edit_message_text(
@@ -3835,11 +4763,8 @@ async def ui_edit_or_send(bot, chat_id, message_id, text, kb=None,
         chat_id=chat_id, text=text,
         parse_mode=parse_mode, reply_markup=kb,
     )
-    if message_id and msg.message_id != message_id:
-        try:
-            await bot.delete_message(chat_id=chat_id, message_id=message_id)
-        except Exception:
-            pass
+    if keep_menu:
+        track_menu(chat_id, msg.message_id)
     return msg.message_id
 
 
@@ -3850,9 +4775,10 @@ async def ui_edit_q(q, text, kb=None, parse_mode='HTML'):
         await ui_edit_q(q, '⏳ Выполняется...', kb=kill_kb)
     """
     try:
-        await safe_query_edit_text(q, text, parse_mode=parse_mode, reply_markup=kb)
-        set_last_msg(q.message.chat_id, q.message.message_id)
-        return q.message.message_id
+        edited = await safe_query_edit_text(q, text, parse_mode=parse_mode, reply_markup=kb)
+        message_id = getattr(edited, 'message_id', q.message.message_id)
+        set_last_msg(q.message.chat_id, message_id)
+        return message_id
     except Exception as e:
         if 'not modified' in str(e).lower():
             return q.message.message_id
@@ -3883,95 +4809,274 @@ def set_last_msg(chat_id, msg_id):
 def get_last_msg(chat_id):
     return _lm_load().get(str(chat_id))
 
+from core.card_cleanup import (track_menu, protect_card, cleanup_cards,
+                               remove_or_compact, cleanup_can_request)
+
+
+async def _clear_command_cards(bot, chat_id, before_id):
+    # The new answer is already visible. Only IDs older than it are candidates.
+    await cleanup_cards(bot, chat_id, before_id=before_id)
+    await notify_cleanup(bot, chat_id, before_id=before_id)
+
+
+async def send_command_card(ctx, chat_id, text, *, reply_markup=None, parse_mode='HTML',
+                            remember=False):
+    sent = await ctx.bot.send_message(chat_id=chat_id, text=text,
+                                      reply_markup=reply_markup, parse_mode=parse_mode)
+    track_menu(chat_id, sent.message_id)
+    if remember:
+        set_last_msg(chat_id, sent.message_id)
+    task = _clear_command_cards(ctx.bot, chat_id, sent.message_id)
+    schedule = getattr(ctx.application, 'create_task', None)
+    if schedule is None:  # small host fixtures or a caller outside the dispatcher
+        await task
+    else:
+        schedule(task)
+    return sent
+
+
 async def show_card(update, ctx, text, kb=None, parse_mode='HTML'):
-    """Удаляет сообщение пользователя; редактирует последнее сообщение бота
-    (или отправляет новое, если предыдущего нет)."""
-    import logging
-    log = logging.getLogger(__name__)
+    """Direct commands open disposable menus; other calls may be functional."""
     chat_id = update.effective_chat.id
+    message = getattr(update, 'message', None)
+    direct = any(entity.type == 'bot_command' and entity.offset == 0
+                 for entity in (getattr(message, 'entities', ()) or ()))
+    if direct:
+        sent = await send_command_card(ctx, chat_id, text, reply_markup=kb,
+                                       parse_mode=parse_mode, remember=True)
+        return sent.message_id
     last_id = get_last_msg(chat_id)
-    if last_id:
+    if last_id and protect_chat_card(chat_id, last_id):
         try:
-            await ctx.bot.edit_message_text(
-                chat_id=chat_id, message_id=last_id,
-                text=text, parse_mode=parse_mode, reply_markup=kb,
-            )
+            await ctx.bot.edit_message_text(chat_id=chat_id, message_id=last_id, text=text,
+                                            parse_mode=parse_mode, reply_markup=kb)
             return last_id
         except Exception as e:
             if 'not modified' in str(e).lower():
                 return last_id
-    msg = await ctx.bot.send_message(
-        chat_id=chat_id, text=text, parse_mode=parse_mode, reply_markup=kb,
-    )
-    set_last_msg(chat_id, msg.message_id)
-    if last_id and last_id != msg.message_id:
-        try:
-            await ctx.bot.delete_message(chat_id=chat_id, message_id=last_id)
-        except Exception:
-            pass
-    return msg.message_id
+    sent = await ctx.bot.send_message(chat_id=chat_id, text=text, parse_mode=parse_mode, reply_markup=kb)
+    set_last_msg(chat_id, sent.message_id)
+    return sent.message_id
 
 
 # ================== Уведомления Net Watch ==================
 
 import time as _time_notif
 NOTIF_FILE = '/opt/router_bot/data/net_watch/notifications.json'
+# Sent IDs awaiting a successful local journal write, not a second Telegram send.
+_NOTIF_PENDING = {}
+# Telegram confirmed these IDs; retain them until the latest journal is saved.
+_NOTIF_SETTLED = set()
+_NOTIF_BATCH = 32
+_NOTIF_RETRY_AT = 0.0
+_NOTIF_RETRY_INTERVAL = 15.0
 
 def _notif_load():
     try:
-        with open(NOTIF_FILE) as f:
-            return _json_lm.load(f)
-    except Exception:
+        with open(NOTIF_FILE, encoding='utf-8') as f:
+            data = _json_lm.load(f)
+        return data if isinstance(data, dict) else None
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError):
+        return None  # Do not overwrite an unreadable registry.
 
 def _notif_save(data):
+    import tempfile
+    pending = None
     try:
-        os.makedirs(os.path.dirname(NOTIF_FILE), exist_ok=True)
-        with open(NOTIF_FILE, 'w') as f:
+        directory = os.path.dirname(NOTIF_FILE)
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory,
+                                         prefix='.notifications-', delete=False) as f:
+            pending = f.name
             _json_lm.dump(data, f)
-    except Exception:
+        os.replace(pending, NOTIF_FILE)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+    finally:
+        if pending is not None:
+            try:
+                os.unlink(pending)
+            except OSError:
+                pass
+
+def reap_notif_write_temps():
+    """Only call at startup after the exclusive bot instance lock is acquired."""
+    import re
+    import stat
+    try:
+        # A missing journal directory is normal on first run. Do not follow
+        # a directory symlink or remove anything using a resolved target path.
+        fd = os.open(os.path.dirname(NOTIF_FILE), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if not re.fullmatch(r'\.notifications-[a-z0-9_]{8}', entry.name):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                            and info.st_uid == os.geteuid()
+                            and not (stat.S_IMODE(info.st_mode) & 0o177)):
+                        os.unlink(entry.name, dir_fd=fd)
+                except OSError:
+                    pass  # The journal is still usable even without temp cleanup.
+    except OSError:
         pass
+    finally:
+        os.close(fd)
+
+
+def _notif_flush(*, allow_defer=False):
+    global _NOTIF_RETRY_AT
+    if not _NOTIF_PENDING or (allow_defer and _time_notif.monotonic() < _NOTIF_RETRY_AT):
+        return
+    data = _notif_load()
+    if data is not None:
+        accepted = []
+        known_by_chat = {}
+        dirty = False
+        for (cid, mid), ts in _NOTIF_PENDING.items():
+            rows = data.setdefault(cid, [])
+            if not isinstance(rows, list):
+                continue
+            if cid not in known_by_chat:
+                known_by_chat[cid] = {row['id'] for row in rows
+                                      if isinstance(row, dict) and type(row.get('id')) is int}
+            known = known_by_chat[cid]
+            if mid not in known:
+                rows.append({'id': mid, 'ts': ts})
+                known.add(mid)
+                dirty = True
+            accepted.append((cid, mid))
+        if not dirty or _notif_save(data):
+            for key in accepted:
+                _NOTIF_PENDING.pop(key, None)
+    # A burst of deliveries should not hammer failed storage. Explicit cleanup
+    # still tries immediately, and uses the original timestamps on recovery.
+    _NOTIF_RETRY_AT = (_time_notif.monotonic() + _NOTIF_RETRY_INTERVAL
+                       if _NOTIF_PENDING else 0.0)
+
 
 def notify_register(chat_id, message_id):
-    data = _notif_load()
-    cid = str(chat_id)
-    lst = data.setdefault(cid, [])
-    lst.append({"id": int(message_id), "ts": int(_time_notif.time())})
-    data[cid] = lst[-200:]
-    _notif_save(data)
+    cid, mid = str(int(chat_id)), int(message_id)
+    key = (cid, mid)
+    if mid <= 0 or key in _NOTIF_SETTLED:
+        return False
+    _NOTIF_PENDING.setdefault(key, int(_time_notif.time()))
+    _notif_flush(allow_defer=True)
+    return key not in _NOTIF_PENDING
 
-async def notify_cleanup(bot, chat_id=None, older_than_hours=None, exclude_msg_id=None):
-    """Удаляет уведомления. Если exclude_msg_id задан — не трогает это сообщение."""
+
+def _forget_notices(keys):
     data = _notif_load()
-    now = int(_time_notif.time())
-    cutoff = now - int(older_than_hours * 3600) if older_than_hours else None
-    changed = False
-    for cid in list(data.keys()):
-        if chat_id is not None and str(chat_id) != cid:
+    if data is None:
+        return set()
+    grouped = {}
+    for cid, mid in keys:
+        grouped.setdefault(cid, set()).add(mid)
+    accepted = set()
+    dirty = False
+    for cid, ids in grouped.items():
+        old = data.get(cid, [])
+        if not isinstance(old, list):
             continue
-        lst = data[cid]
-        remaining = []
-        for item in lst:
-            msg_id = item.get('id')
-            if exclude_msg_id and msg_id == exclude_msg_id:
-                remaining.append(item)
-                continue
-            ts = item.get('ts', 0)
-            if cutoff is not None and ts >= cutoff:
-                remaining.append(item)
+        remaining = [row for row in old
+                     if not (isinstance(row, dict) and type(row.get('id')) is int
+                             and row['id'] in ids)]
+        if remaining != old:
+            dirty = True
+            if remaining:
+                data[cid] = remaining
+            else:
+                data.pop(cid)
+        accepted.update((cid, mid) for mid in ids)
+    if dirty and not _notif_save(data):
+        return set()
+    for key in accepted:
+        _NOTIF_PENDING.pop(key, None)
+    return accepted
+
+
+def _flush_notif_removals():
+    if _NOTIF_SETTLED:
+        _NOTIF_SETTLED.difference_update(_forget_notices(_NOTIF_SETTLED))
+
+
+def _forget_notice(chat_id, message_id):
+    # A confirmed deletion or compaction waiting on disk is not a reusable card.
+    key = (str(chat_id), message_id)
+    return key not in _NOTIF_SETTLED and key in _forget_notices({key})
+
+
+def protect_chat_card(chat_id, message_id):
+    """Stop disposal before editing a card that may become a workflow."""
+    # A delete may already be on the wire. Don't repurpose the same ID.
+    return protect_card(chat_id, message_id) and _forget_notice(chat_id, message_id)
+
+
+async def notify_cleanup(bot, chat_id=None, older_than_hours=None, exclude_msg_id=None,
+                         before_id=None, cutoff_ts=None):
+    """Best-effort cleanup of known notifications, retaining temporary failures."""
+    _flush_notif_removals()
+    if not cleanup_can_request():
+        return
+    _notif_flush()
+    data = _notif_load()
+    if data is None:
+        return
+    cutoff = cutoff_ts
+    if cutoff is None and older_than_hours:
+        cutoff = int(_time_notif.time()) - int(older_than_hours * 3600)
+    buffered = 0
+    try:
+        for cid, items in data.items():
+            if chat_id is not None and str(chat_id) != cid:
                 continue
             try:
-                await bot.delete_message(chat_id=int(cid), message_id=msg_id)
-            except Exception:
-                pass
-        if len(remaining) != len(lst):
-            changed = True
-        if remaining:
-            data[cid] = remaining
-        else:
-            del data[cid]
-    if changed:
-        _notif_save(data)
+                target_chat = int(cid)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not cleanup_can_request():
+                    return
+                if not isinstance(item, dict):
+                    continue
+                mid = item.get('id')
+                if type(mid) is not int or mid <= 0 or mid == exclude_msg_id:
+                    continue
+                ts = item.get('ts')
+                if cutoff is not None and (type(ts) is not int or ts <= 0 or ts > cutoff):
+                    continue  # An unclassified/malformed timestamp is not known to be old.
+                if before_id is not None and mid >= before_id:
+                    continue
+                # Recheck after earlier requests in this batch: the ID could have
+                # become a functional card while Telegram was responding.
+                def still_disposable():
+                    if (cid, mid) in _NOTIF_SETTLED:
+                        return False
+                    current = _notif_load()
+                    rows = current.get(cid) if isinstance(current, dict) else None
+                    return isinstance(rows, list) and any(
+                        isinstance(row, dict) and type(row.get('id')) is int and row['id'] == mid
+                        for row in rows)
+                if await remove_or_compact(bot, target_chat, mid, still_disposable=still_disposable):
+                    key = (cid, mid)
+                    _NOTIF_PENDING.pop(key, None)
+                    _NOTIF_SETTLED.add(key)
+                    buffered += 1
+                    if buffered >= _NOTIF_BATCH:
+                        _flush_notif_removals()
+                        buffered = 0
+    finally:
+        if buffered:
+            _flush_notif_removals()
 
 
 def save_secret_env_values(path: str, values: dict):
@@ -4046,14 +5151,20 @@ async def safe_query_edit_text(query, text, *args, **kwargs):
     Never suppress unexpected Bot API errors. Keep the menu's last-message ID in
     sync, so the next action edits the replacement rather than the deleted card.
     """
+    import telegram
     from telegram.error import BadRequest
     try:
         return await query.edit_message_text(text, *args, **kwargs)
-    except BadRequest as error:
+    except (BadRequest, TypeError) as error:
         detail = str(error).lower()
-        if 'message is not modified' in detail or 'message not modified' in detail:
+        if isinstance(error, TypeError):
+            inaccessible = getattr(telegram, 'InaccessibleMessage', ())
+            if (not isinstance(getattr(query, 'message', None), inaccessible)
+                    or detail != 'cannot edit an inaccessible message'):
+                raise
+        elif 'message is not modified' in detail or 'message not modified' in detail:
             return getattr(query, 'message', None)
-        if not any(marker in detail for marker in (
+        elif not any(marker in detail for marker in (
                 'message to edit not found', 'message_id_invalid',
                 "message can't be edited", 'message can not be edited')):
             raise
@@ -4250,9 +5361,27 @@ CRON_ROTATE=''
 if [ -n "$LOGROTATE_BIN" ]; then
     CRON_ROTATE="17 3 * * * $LOGROTATE_BIN -s /opt/var/run/routerbot-logrotate.status /opt/etc/logrotate.d/router_bot >/dev/null 2>&1"
 fi
+_rb_cron_filter='{
+        ours=0
+        if ($0 !~ /^[[:space:]]*#/ && NF >= 6) {
+            if ($6 == "/opt/etc/init.d/S99routerbot_health") ours=1
+            if ($6 ~ /(^|\/)logrotate$/) {
+                for (i=7; i<=NF; i++) {
+                    if ($i == "/opt/etc/logrotate.d/router_bot") ours=1
+                }
+            }
+        }
+        if (ours == wanted) print
+    }'
 for _cf in /opt/var/spool/cron/crontabs/root /opt/etc/crontabs/root /opt/etc/crontab; do
     [ -f "$_cf" ] || continue
-    sed -i '\|/opt/etc/init.d/S99routerbot_health|d; \|/opt/etc/logrotate.d/router_bot|d' "$_cf" || exit 1
+    _cron_tmp=$(mktemp "$_cf.routerbot.XXXXXX") || exit 1
+    if ! cp -p "$_cf" "$_cron_tmp" ||
+       ! awk -v wanted=0 "$_rb_cron_filter" "$_cf" > "$_cron_tmp" ||
+       ! mv -f "$_cron_tmp" "$_cf"; then
+        rm -f "$_cron_tmp"
+        exit 1
+    fi
 done
 touch "$_CRON_TARGET" || exit 1
 printf '%s\n' "$CRON_LINE" >> "$_CRON_TARGET"
@@ -4419,12 +5548,39 @@ mkdir -p '/opt/router_bot'
 echo "  → /opt/router_bot/install.sh"
 cat > '/opt/router_bot/install.sh' << 'RB_INSTALL_SH_EOF'
 #!/bin/sh
+# Standalone BusyBox ash can dispatch its own ip applet before consulting
+# PATH. Resolve the real external executable and invoke its absolute path,
+# as Python's routing transaction does. No shell applet may substitute for it.
+rb_route_ip() {
+    for _rb_ip_external in /opt/sbin/ip /opt/bin/ip; do
+        if [ -f "$_rb_ip_external" ] && [ -x "$_rb_ip_external" ]; then
+            "$_rb_ip_external" "$@"
+            return $?
+        fi
+    done
+    _rb_ip_path=$PATH:
+    while [ -n "$_rb_ip_path" ]; do
+        _rb_ip_dir=${_rb_ip_path%%:*}
+        _rb_ip_path=${_rb_ip_path#*:}
+        case "$_rb_ip_dir" in
+            /*)
+                if [ -f "$_rb_ip_dir/ip" ] && [ -x "$_rb_ip_dir/ip" ]; then
+                    "$_rb_ip_dir/ip" "$@"
+                    return $?
+                fi
+                ;;
+        esac
+    done
+    echo 'Router Bot: ip executable not found on absolute PATH' >&2
+    return 127
+}
+
 set -e
 
 # This embedded installer must be launched by the full self-contained setup.
 # Running it alone cannot snapshot and roll back KeeneticOS static routes.
 if [ -z "${RB_ROUTE_TXN_MARKER:-}" ] || [ -z "${RB_ROUTE_TARGET:-}" ]; then
-    echo '❌ Нет транзакции маршрутов: запустите полный router_bot_setup_0.0.10-18.sh, а не /opt/router_bot/install.sh.'
+    echo '❌ Нет транзакции маршрутов: запустите полный router_bot_setup.sh (0.0.10-20), а не /opt/router_bot/install.sh.'
     exit 1
 fi
 if [ ! -d "${RB_ROUTE_TXN_MARKER%/*}" ] || [ ! -w "${RB_ROUTE_TXN_MARKER%/*}" ]; then
@@ -4466,21 +5622,38 @@ fi
 RB_TEST_TABLE=22098
 RB_TEST_ACTIVE=no
 
+# iproute2 normally reports a freshly absent FIB table as an error.
+# Accept only its known missing-table reply; never mask other ip failures.
+rb_test_table_rows() {
+    _rb_table_status=0
+    _rb_table_reply=$(LC_ALL=C rb_route_ip -4 route show table "$RB_TEST_TABLE" 2>&1) || _rb_table_status=$?
+    if [ "$_rb_table_status" -eq 0 ]; then
+        printf '%s' "$_rb_table_reply"
+        return 0
+    fi
+    case "$_rb_table_reply" in
+      'Error: ipv4: FIB table does not exist.'|'Error: ipv4: FIB table does not exist.
+Dump terminated'|'RTNETLINK answers: No such file or directory
+Dump terminated') return 0 ;;
+    esac
+    return 1
+}
+
 rb_test_cleanup() {
     if [ "$RB_TEST_ACTIVE" = yes ]; then
         for _item in '149.154.166.110/32|1990' '149.154.160.0/20|1991' '91.108.4.0/22|1992'; do
             _net=${_item%%|*}; _pref=${_item#*|}
-            ip -4 rule del pref "$_pref" to "$_net" lookup "$RB_TEST_TABLE" >/dev/null 2>&1 || true
-            ip -4 route del "$_net" table "$RB_TEST_TABLE" >/dev/null 2>&1 || true
+            rb_route_ip -4 rule del pref "$_pref" to "$_net" lookup "$RB_TEST_TABLE" >/dev/null 2>&1 || true
+            rb_route_ip -4 route del "$_net" table "$RB_TEST_TABLE" >/dev/null 2>&1 || true
         done
-        _rb_left=$(ip -4 rule show 2>/dev/null) || _rb_left=''
+        _rb_left=$(rb_route_ip -4 rule show 2>/dev/null) || return 1
         for _p in 1990 1991 1992; do
             if printf '%s\n' "$_rb_left" | awk -v p="$_p:" '$1==p {hit=1} END{exit !hit}'; then
                 echo "  ❌ Временное правило $_p не удалось снять" >&2
                 return 1
             fi
         done
-        _rb_table_left=$(ip -4 route show table "$RB_TEST_TABLE" 2>/dev/null) || _rb_table_left='?'
+        _rb_table_left=$(rb_test_table_rows) || return 1
         if [ -n "$_rb_table_left" ]; then
             echo "  ❌ Временная таблица $RB_TEST_TABLE не очищена" >&2
             return 1
@@ -4496,7 +5669,7 @@ trap 'exit 129' HUP
 
 rb_check_route() {
     _dest=$1; _wanted=$2
-    _actual=$(ip -4 route get "$_dest" 2>/dev/null | head -1) || return 1
+    _actual=$(rb_route_ip -4 route get "$_dest" 2>/dev/null | head -1) || return 1
     case " $_actual " in
         *" dev $_wanted "*) return 0 ;;
     esac
@@ -4506,14 +5679,14 @@ rb_check_route() {
 
 rb_test_apply() {
     _if=$1; _src=$2
-    rb_test_cleanup
+    rb_test_cleanup || return 1
     case "$_if" in ''|*[!a-zA-Z0-9_.:-]*) echo '  ❌ Недопустимое имя интерфейса'; return 1 ;; esac
     case "$_src" in ''|*[!0-9.]*) echo '  ❌ У интерфейса нет корректного IPv4'; return 1 ;; esac
-    ip -4 -o addr show dev "$_if" 2>/dev/null | awk -v a="$_src" '
+    rb_route_ip -4 -o addr show dev "$_if" 2>/dev/null | awk -v a="$_src" '
       $3=="inet" {split($4,v,"/"); if (v[1]==a) found=1} END {exit !found}' || {
         echo "  ❌ Адрес $_src отсутствует на $_if"; return 1;
     }
-    _rules=$(ip -4 rule show 2>/dev/null) || return 1
+    _rules=$(rb_route_ip -4 rule show 2>/dev/null) || return 1
     for _p in 1990 1991 1992; do
         if printf '%s\n' "$_rules" | awk -v p="$_p:" '$1==p {hit=1} END {exit !hit}'; then
             echo "  ❌ Временный приоритет $_p уже занят. Чужие правила не изменяю."
@@ -4527,20 +5700,20 @@ rb_test_apply() {
         echo '  ❌ В системе есть fwmark-правило с приоритетом >= 1990; автоматическая проверка небезопасна.'
         return 1
     fi
-    _existing=$(ip -4 route show table "$RB_TEST_TABLE" 2>/dev/null) || return 1
+    _existing=$(rb_test_table_rows) || return 1
     if [ -n "$_existing" ]; then
         echo "  ❌ Таблица $RB_TEST_TABLE уже занята, чужие маршруты не трогаю."
         return 1
     fi
     RB_TEST_ACTIVE=yes
     for _net in 149.154.166.110/32 149.154.160.0/20 91.108.4.0/22; do
-        ip -4 route add "$_net" dev "$_if" src "$_src" table "$RB_TEST_TABLE" 2>/dev/null || {
+        rb_route_ip -4 route add "$_net" dev "$_if" src "$_src" table "$RB_TEST_TABLE" 2>/dev/null || {
             echo "  ❌ Нельзя добавить временный маршрут $_net"; rb_test_cleanup; return 1;
         }
     done
     for _item in '149.154.166.110/32|1990' '149.154.160.0/20|1991' '91.108.4.0/22|1992'; do
         _net=${_item%%|*}; _pref=${_item#*|}
-        ip -4 rule add pref "$_pref" to "$_net" lookup "$RB_TEST_TABLE" 2>/dev/null || {
+        rb_route_ip -4 rule add pref "$_pref" to "$_net" lookup "$RB_TEST_TABLE" 2>/dev/null || {
             echo "  ❌ Нельзя применить временное правило $_pref"; rb_test_cleanup; return 1;
         }
     done
@@ -4572,7 +5745,7 @@ rb_api_works() {
     rm -f "$_rb_http_err"
     if [ "$_rb_curl_rc" -ne 0 ]; then
         echo '  ❌ HTTPS к api.telegram.org недоступен по обычному маршруту.'
-        _route=$(ip -4 route get 149.154.166.110 2>/dev/null | head -1)
+        _route=$(rb_route_ip -4 route get 149.154.166.110 2>/dev/null | head -1)
         echo "     ip route get 149.154.166.110: ${_route:-нет маршрута}"
         if [ "${USE_VPN:-no}" = yes ] && [ -n "${VPN_IF:-}" ]; then
             _via_code=$(/opt/bin/curl --noproxy '*' -4 -sS -I \
@@ -4586,9 +5759,9 @@ rb_api_works() {
             fi
         fi
         echo '     Правила Telegram Router Bot:'
-        ip -4 rule show 2>/dev/null | grep -E '^(199[0-9]|200[0-2]):' | head -8 || true
+        rb_route_ip -4 rule show 2>/dev/null | grep -E '^(199[0-9]|200[0-2]):' | head -8 || true
         echo '     Таблица 22097:'
-        ip -4 route show table 22097 2>/dev/null | head -5 || true
+        rb_route_ip -4 route show table 22097 2>/dev/null | head -5 || true
         return 1
     fi
     case "$_code" in 2??|3??|4??) : ;; *) echo "  ❌ Telegram вернул HTTP $_code"; return 1 ;; esac
@@ -4668,6 +5841,41 @@ rb_test_persistent() {
         rb_api_works && return 0
     fi
     echo '  ❌ Выбранный VPN виден в таблицах маршрутизации, но реальный HTTPS недоступен.'
+    return 1
+}
+
+rb_process_matches() {
+    case "$1" in ''|*[!0-9]*|0) return 1 ;; esac
+    kill -0 "$1" 2>/dev/null &&
+        [ -r "/proc/$1/cmdline" ] &&
+        tr '\000' '\n' < "/proc/$1/cmdline" | grep -Fxq "$BASE_DIR/main.py"
+}
+
+rb_start_and_wait() {
+    _rb_old_ready=$(cat /var/run/routerbot.ready 2>/dev/null || true)
+    rm -f /var/run/routerbot.ready || return 1
+    if [ -n "${RB_ROUTE_TXN_MARKER:-}" ]; then
+        : > "${RB_ROUTE_TXN_MARKER}.bot-start-attempted" || return 1
+    fi
+    "$INIT_DIR/S98routerbot" "$1" || return 1
+    _rb_wait=0
+    while [ "$_rb_wait" -lt 45 ]; do
+        [ ! -e /var/run/routerbot.giveup ] || return 1
+        _rb_pid=$(cat /var/run/routerbot.ready 2>/dev/null || true)
+        if [ "$_rb_pid" != "$_rb_old_ready" ] && rb_process_matches "$_rb_pid"; then
+            # The post_init marker precedes polling. Require the same current
+            # child/marker to stay alive after a bounded startup grace period.
+            sleep 3
+            if [ ! -e /var/run/routerbot.giveup ] &&
+               [ "$_rb_pid" = "$(cat /var/run/routerbot.ready 2>/dev/null)" ] &&
+               rb_process_matches "$_rb_pid"; then
+                echo "✅ Router Bot инициализирован (Python PID $_rb_pid)"
+                return 0
+            fi
+        fi
+        sleep 1
+        _rb_wait=$((_rb_wait+1))
+    done
     return 1
 }
 
@@ -4789,40 +5997,57 @@ else
     if [ -n "$MISSING_OPKG" ]; then
         echo ""
         # --- Автоопределение архитектуры Entware ---
-_entware_arch=""
-# Источник истины — активный feed Entware. Последний компонент URL может
-# быть /keenetic; каталог архитектуры находится непосредственно перед ним.
-_feed_url=$(awk '$1 !~ /^#/ && ($1=="src/gz" || $1=="src") && $2=="entware" {print $NF; exit}' /opt/etc/opkg.conf 2>/dev/null)
-_feed_url=${_feed_url%/}
-case "$_feed_url" in */keenetic) _feed_url=${_feed_url%/keenetic} ;; esac
-_entware_arch=${_feed_url##*/}
-# Нормализуем старые имена каталогов, даже если они указаны в активном feed.
-case "$_entware_arch" in
-    aarch64-3.10) _entware_arch="aarch64-k3.10" ;;
-    mipselsf-3.4) _entware_arch="mipselsf-k3.4" ;;
-    mipssf-3.4) _entware_arch="mipssf-k3.4" ;;
-    armv5sf-3.2) _entware_arch="armv5sf-k3.2" ;;
-    armv7sf-3.2) _entware_arch="armv7sf-k3.2" ;;
-    x64-3.2) _entware_arch="x64-k3.2" ;;
-esac
-case "$_entware_arch" in
-    ''|*[!A-Za-z0-9_.+-]*) _entware_arch="" ;;
-esac
-
-# Если feed не настроен, переводим известные opkg ABI-теги в каталоги Entware.
-# Неизвестную архитектуру не подменяем MIPS: текущий opkg.conf не меняем.
-if [ -z "$_entware_arch" ]; then
-    _opkg_arch=$(opkg print-architecture 2>/dev/null \
-        | awk '$1=="arch" && $2!="all" && $2!~/_kn$/ && $3+0>max {max=$3+0; a=$2} END{print a}')
-    case "$_opkg_arch" in
-        aarch64|aarch64-3.10|aarch64-k3.10) _entware_arch="aarch64-k3.10" ;;
-        mipsel|mipselsf-3.4|mipselsf-k3.4) _entware_arch="mipselsf-k3.4" ;;
-        mips|mipssf-3.4|mipssf-k3.4) _entware_arch="mipssf-k3.4" ;;
-        armv7|armv7l|armv7sf-3.2|armv7sf-k3.2) _entware_arch="armv7sf-k3.2" ;;
-        x64|x86_64|amd64|x64-3.2|x64-k3.2) _entware_arch="x64-k3.2" ;;
-        x86-64|x86-64-k3.2) _entware_arch="x86-64-k3.2" ;;
-        mips64|mips64el|mips64elsf-k3.4) _entware_arch="mips64elsf-k3.4" ;;
+# Read the installed Entware feed and the most preferred known opkg ABI.
+# Never infer endianness from uname or switch mirrors when sources disagree.
+rb_entware_feed_name() {
+    _rb_abi=${1%_kn}
+    case "$_rb_abi" in
+        aarch64-k3.10|aarch64|aarch64-3.10) printf "%s\n" aarch64-k3.10 ;;
+        mipselsf-k3.4|mipsel|mipsel-3.4|mipselsf-3.4) printf "%s\n" mipselsf-k3.4 ;;
+        mipssf-k3.4|mips|mips-3.4|mipssf-3.4) printf "%s\n" mipssf-k3.4 ;;
+        armv7sf-k3.2|armv7|armv7l|armv7-3.2|armv7sf-3.2) printf "%s\n" armv7sf-k3.2 ;;
+        armv5sf-k3.2|armv5-3.2|armv5sf-3.2) printf "%s\n" armv5sf-k3.2 ;;
+        x64-k3.2|x64|x86_64|amd64|x64-3.2|x86-64) printf "%s\n" x64-k3.2 ;;
+        armv7sf-k2.6|armv7sf-2.6) printf "%s\n" armv7sf-k2.6 ;;
+        x86-k2.6|x86-2.6) printf "%s\n" x86-k2.6 ;;
     esac
+}
+_rb_feed_urls=$(awk '$1 !~ /^#/ && ($1=="src/gz" || $1=="src") && $2=="entware" {print $NF}' /opt/etc/opkg.conf 2>/dev/null)
+_entware_feed=''
+_rb_ambiguous=no
+for _feed_url in $_rb_feed_urls; do
+    _feed_url=${_feed_url%/}
+    case "$_feed_url" in */keenetic) _feed_url=${_feed_url%/keenetic} ;; esac
+    _rb_this_feed=$(rb_entware_feed_name "${_feed_url##*/}")
+    [ -n "$_rb_this_feed" ] || continue
+    if [ -n "$_entware_feed" ] && [ "$_entware_feed" != "$_rb_this_feed" ]; then
+        _rb_ambiguous=yes
+        break
+    fi
+    _entware_feed=$_rb_this_feed
+done
+_entware_arch="$_entware_feed"
+_entware_abi=""
+_rb_arches=$(opkg print-architecture 2>/dev/null) || _rb_arches=''
+_rb_top_priorities=$(printf '%s\n' "$_rb_arches" | awk '
+    $1=="arch" && $2!="all" && $2!="noarch" && $3~/^[0-9]+$/ {
+        if ($3+0 > max || !seen) { names=$2; max=$3+0; seen=1 }
+        else if ($3+0 == max) names=names " " $2
+    }
+    END { print names }')
+for _rb_raw_abi in $_rb_top_priorities; do
+    _rb_this_abi=$(rb_entware_feed_name "$_rb_raw_abi")
+    if [ -z "$_rb_this_abi" ] || { [ -n "$_entware_abi" ] && [ "$_entware_abi" != "$_rb_this_abi" ]; }; then
+        _rb_ambiguous=yes
+        break
+    fi
+    _entware_abi=$_rb_this_abi
+done
+if [ "$_rb_ambiguous" = yes ] || { [ -n "$_entware_feed" ] && [ -n "$_entware_abi" ] && [ "$_entware_feed" != "$_entware_abi" ]; }; then
+    _entware_arch=''
+    echo '  ⚠️  Entware feed и ABI неоднозначны или не совпадают; зеркала не меняю'
+elif [ -z "$_entware_arch" ]; then
+    _entware_arch=$_entware_abi
 fi
 if [ -n "$_entware_arch" ]; then
     echo "  Архитектура Entware (активный feed/ABI): $_entware_arch"
@@ -4901,6 +6126,14 @@ for _mb in $_MIRROR_BASES; do
         "$_OPKG_CONF_BAK" > /opt/etc/opkg.conf.tmp.$$; then
         echo "    ❌ Не удалось подготовить opkg.conf"
         continue
+    fi
+    # Keep the original and the exact installed version in the outer journal.
+    # Rollback will not overwrite a later independent edit to opkg.conf.
+    if [ -n "${RB_ROUTE_TXN_MARKER:-}" ]; then
+        if [ ! -f "${RB_ROUTE_TXN_MARKER}.opkg-before" ]; then
+            cp -p "$_OPKG_CONF_BAK" "${RB_ROUTE_TXN_MARKER}.opkg-before" || exit 1
+        fi
+        cp -p /opt/etc/opkg.conf.tmp.$$ "${RB_ROUTE_TXN_MARKER}.opkg-after" || exit 1
     fi
     if ! mv /opt/etc/opkg.conf.tmp.$$ /opt/etc/opkg.conf; then
         echo "    ❌ Не удалось применить opkg.conf"
@@ -5047,7 +6280,7 @@ if [ "$MODE" != "install" ]; then
     done
     if [ "$_ANS_R" = "y" ] || [ "$_ANS_R" = "Y" ]; then
         echo ""
-        _TUNABLES=$(ip -o link show 2>/dev/null \
+        _TUNABLES=$(rb_route_ip -o link show 2>/dev/null \
             | sed "s/@[^ :]*//g" \
             | awk -F": " '$2 ~ /^(opkgtun[0-9]+|opkgtap[0-9]+|nwg[0-9]+|awg[0-9]+|wg[0-9]+|ovpn[0-9]+|tun[0-9]+|tap[0-9]+|l2tp[0-9]+|pptp[0-9]+|sstp[0-9]+)$/ { print $2 }')
         if [ -z "$_TUNABLES" ]; then
@@ -5057,26 +6290,26 @@ if [ "$MODE" != "install" ]; then
             _n=0
             _first_up=""
             for _t in $_TUNABLES; do
-                if ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+                if rb_route_ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
                     _n=$((_n+1))
                     _all_tuns="$_all_tuns $_t"
                     [ -z "$_first_up" ] && _first_up="$_t"
-                    _tip=$(ip -4 -o addr show dev "$_t" 2>/dev/null | awk "{print \$4}" | cut -d/ -f1 | head -1)
+                    _tip=$(rb_route_ip -4 -o addr show dev "$_t" 2>/dev/null | awk "{print \$4}" | cut -d/ -f1 | head -1)
                     echo "    $_n) $_t  ${_tip:-no-IP}  [UP]"
                 fi
             done
             for _t in $_TUNABLES; do
-                if ! ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+                if ! rb_route_ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
                     _n=$((_n+1))
                     _all_tuns="$_all_tuns $_t"
-                    _tip=$(ip -4 -o addr show dev "$_t" 2>/dev/null | awk "{print \$4}" | cut -d/ -f1 | head -1)
+                    _tip=$(rb_route_ip -4 -o addr show dev "$_t" 2>/dev/null | awk "{print \$4}" | cut -d/ -f1 | head -1)
                     echo "    $_n) $_t  ${_tip:-no-IP}  [DOWN]"
                 fi
             done
             echo ""
             _preferred_if=$(sed -n "s/^VPN_IF='\(.*\)'/\1/p" "$BASE_DIR/config.env" 2>/dev/null | head -1)
             if [ -n "$_preferred_if" ] &&
-               ip -o link show dev "$_preferred_if" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+               rb_route_ip -o link show dev "$_preferred_if" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
                 case " $_all_tuns " in *" $_preferred_if "*) _first_up="$_preferred_if" ;; esac
             fi
             _new_vpn_if=""
@@ -5109,7 +6342,7 @@ if [ "$MODE" != "install" ]; then
                 done
             fi
 
-            _new_vpn_src=$(ip -4 -o addr show dev "$_new_vpn_if" 2>/dev/null | awk "{print \$4}" | cut -d/ -f1 | head -1)
+            _new_vpn_src=$(rb_route_ip -4 -o addr show dev "$_new_vpn_if" 2>/dev/null | awk "{print \$4}" | cut -d/ -f1 | head -1)
             if [ -z "$_new_vpn_src" ]; then
                 echo "  ❌ На $_new_vpn_if нет IPv4; прежний интерфейс сохранён."
             elif ! /opt/bin/curl -4 -fsSI --interface "$_new_vpn_if" --connect-timeout 7 --max-time 12 \
@@ -5189,11 +6422,18 @@ try:
     d = json.loads(r.read())
     print("OK:" + d["result"].get("username", "") if d.get("ok") else "FAIL_OTHER:bad")
 except urllib.error.HTTPError as e:
-    print(f"FAIL_TOKEN:HTTP {e.code}")
-except urllib.error.URLError as e:
-    print(f"FAIL_NET:{e.reason}")
+    if e.code in (401, 404):
+        print(f"FAIL_TOKEN:HTTP {e.code}")
+    elif e.code == 429:
+        print("FAIL_RATE:HTTP 429")
+    elif 500 <= e.code < 600:
+        print(f"FAIL_SERVER:HTTP {e.code}")
+    else:
+        print(f"FAIL_OTHER:HTTP {e.code}")
+except urllib.error.URLError:
+    print("FAIL_NET")
 except Exception as e:
-    print(f"FAIL_OTHER:{type(e).__name__}:{e}")
+    print("FAIL_OTHER:" + type(e).__name__)
 PYEOF
 )
             case "$_RES" in
@@ -5207,12 +6447,16 @@ PYEOF
                 FAIL_TOKEN:*)
                     echo "  ❌ Токен неверен: ${_RES#FAIL_TOKEN:}"
                     ;;
-                FAIL_NET:*)
-                    echo "  ❌ Ошибка сети, а не токена: ${_RES#FAIL_NET:}"
-                    echo '  Проверьте маршрут Telegram. Установка остановлена.'
-                    exit 1
-                    ;;
-                *) echo "  ❌ $_RES" ;;
+                FAIL_RATE:*)
+                    echo '  ⚠️ Telegram ограничил частоту запросов (HTTP 429). Повторите позже.'
+                    exit 1 ;;
+                FAIL_SERVER:*)
+                    echo "  ⚠️ Сбой сервера Telegram (${_RES#FAIL_SERVER:}). Повторите позже."
+                    exit 1 ;;
+                FAIL_NET)
+                    echo '  ❌ Ошибка сети, а не токена. Проверьте маршрут Telegram.'
+                    exit 1 ;;
+                *) echo "  ❌ Не удалось проверить токен: $_RES"; exit 1 ;;
             esac
         done
     else
@@ -5283,7 +6527,8 @@ PYEOF
 
     # После отказа от экспериментального SOCKS5 удаляем его переменную
     # только после успешной проверки прямого Telegram-маршрута.
-    sed -i '/^TG_PROXY_URL=/d' "$BASE_DIR/config.env"
+    # Удаляем устаревшие ключи, в том числе прежнюю настройку Heartbeat.
+    sed -i -e '/^TG_PROXY_URL=/d' -e '/^[[:space:]]*HEARTBEAT_INTERVAL[[:space:]]*=/d' -e '/^[[:space:]]*export[[:space:]]\{1,\}HEARTBEAT_INTERVAL[[:space:]]*=/d' "$BASE_DIR/config.env" || exit 1
 
     echo "→ Обновляю init-скрипты..."
     sh /opt/router_bot/ensure_init.sh || exit 1
@@ -5302,7 +6547,10 @@ PYEOF
     fi
     rm -f /var/run/routerbot.giveup /var/run/routerbot.fail
     echo "→ Перезапускаю бота..."
-    /opt/etc/init.d/S98routerbot restart || exit 1
+    rb_start_and_wait restart || {
+        echo "❌ Router Bot не подтвердил запуск после обновления"
+        exit 1
+    }
     echo ""
     echo "════════════════════════════════════════════"
     echo "  ✅ Обновление завершено"
@@ -5324,10 +6572,10 @@ echo "→ Определение параметров сети..."
 # --- Универсальный детект WAN: default via <gw> dev <iface> ---
 detect_wan() {
     # 1. Настоящий WAN: default route с "via" (значит есть gateway)
-    _line=$(ip route show default 2>/dev/null | grep " via " | head -1)
+    _line=$(rb_route_ip route show default 2>/dev/null | grep " via " | head -1)
     if [ -n "$_line" ]; then
         _if=$(echo "$_line" | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')
-        _src=$(ip -4 -o addr show dev "$_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+        _src=$(rb_route_ip -4 -o addr show dev "$_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
         if [ -n "$_if" ] && [ -n "$_src" ]; then
             echo "$_if|$_src"
             return 0
@@ -5335,10 +6583,10 @@ detect_wan() {
     fi
 
     # 2. Fallback: default dev <iface> без via (обычно br0)
-    _line=$(ip route show default 2>/dev/null | head -1)
+    _line=$(rb_route_ip route show default 2>/dev/null | head -1)
     if [ -n "$_line" ]; then
         _if=$(echo "$_line" | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')
-        _src=$(ip -4 -o addr show dev "$_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+        _src=$(rb_route_ip -4 -o addr show dev "$_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
         if [ -n "$_if" ] && [ -n "$_src" ]; then
             echo "$_if|$_src"
             return 0
@@ -5373,7 +6621,7 @@ if [ -z "$WAN_IF" ] || [ -z "$WAN_SRC" ]; then
     exit 1
 fi
 
-WAN_TABLE=$(ip rule show 2>/dev/null | awk -v src="$WAN_SRC" '
+WAN_TABLE=$(rb_route_ip rule show 2>/dev/null | awk -v src="$WAN_SRC" '
     $0 ~ "from " src " " { for(i=1;i<=NF;i++) if($i=="lookup") { print $(i+1); exit } }
 ')
 [ -z "$WAN_TABLE" ] && WAN_TABLE="main"
@@ -5432,12 +6680,12 @@ fi
 
 # Если Telegram уже доступен через VPN, используем тот же туннель,
 # независимо от его технологии. Не путать с прямым доступом через WAN.
-_TG_EXISTING_IF=$(ip -4 route get 149.154.166.110 2>/dev/null | \
+_TG_EXISTING_IF=$(rb_route_ip -4 route get 149.154.166.110 2>/dev/null | \
     awk '{for (i=1;i<=NF;i++) if($i=="dev") {print $(i+1);exit}}')
 case "$_TG_EXISTING_IF" in
     opkgtun[0-9]*|opkgtap[0-9]*|nwg[0-9]*|awg[0-9]*|wg[0-9]*|ovpn[0-9]*|tun[0-9]*|tap[0-9]*|l2tp[0-9]*|pptp[0-9]*|sstp[0-9]*)
         # Защита от случайного совпадения названия без IPv4.
-        ip -4 -o addr show dev "$_TG_EXISTING_IF" 2>/dev/null | grep -q ' inet ' || _TG_EXISTING_IF=''
+        rb_route_ip -4 -o addr show dev "$_TG_EXISTING_IF" 2>/dev/null | grep -q ' inet ' || _TG_EXISTING_IF=''
         ;;
     *) _TG_EXISTING_IF='' ;;
 esac
@@ -5448,7 +6696,7 @@ if [ -n "$_TG_EXISTING_IF" ] && \
     echo "✅ доступен через $_TG_EXISTING_IF"
     USE_VPN="yes"
     VPN_IF="$_TG_EXISTING_IF"
-    VPN_SRC=$(ip -4 -o addr show dev "$VPN_IF" 2>/dev/null | \
+    VPN_SRC=$(rb_route_ip -4 -o addr show dev "$VPN_IF" 2>/dev/null | \
         awk '{print $4}' | cut -d/ -f1 | head -1)
     echo "  Telegram-VPN будет сохранён через KeeneticOS или механизм восстановления Linux."
 elif /opt/bin/curl $_curl_opts "https://api.telegram.org" >/dev/null 2>&1; then
@@ -5467,7 +6715,7 @@ else
     echo ""
 
     # Поиск туннелей (без tunl0, PPP, Tap и т.п.)
-    TUNABLES=$(ip -o link show 2>/dev/null \
+    TUNABLES=$(rb_route_ip -o link show 2>/dev/null \
         | sed 's/@[^ :]*//g' \
         | awk -F': ' '$2 ~ /^(opkgtun[0-9]+|opkgtap[0-9]+|nwg[0-9]+|awg[0-9]+|wg[0-9]+|ovpn[0-9]+|tun[0-9]+|tap[0-9]+|l2tp[0-9]+|pptp[0-9]+|sstp[0-9]+)$/ { print $2 }')
 
@@ -5483,19 +6731,19 @@ else
         _first_up=""
 
         for _t in $TUNABLES; do
-            if ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+            if rb_route_ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
                 _n=$((_n+1))
                 _all_tuns="$_all_tuns $_t"
                 [ -z "$_first_up" ] && _first_up="$_t"
-                _tip=$(ip -4 -o addr show dev "$_t" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+                _tip=$(rb_route_ip -4 -o addr show dev "$_t" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
                 echo "    $_n) $_t  ${_tip:-no-IP}  [UP]"
             fi
         done
         for _t in $TUNABLES; do
-            if ! ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+            if ! rb_route_ip -o link show dev "$_t" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
                 _n=$((_n+1))
                 _all_tuns="$_all_tuns $_t"
-                _tip=$(ip -4 -o addr show dev "$_t" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+                _tip=$(rb_route_ip -4 -o addr show dev "$_t" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
                 echo "    $_n) $_t  ${_tip:-no-IP}  [DOWN]"
             fi
         done
@@ -5503,7 +6751,7 @@ else
 
         _preferred_if=$(sed -n "s/^VPN_IF='\(.*\)'/\1/p" "$BASE_DIR/config.env" 2>/dev/null | head -1)
         if [ -n "$_preferred_if" ] &&
-           ip -o link show dev "$_preferred_if" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+           rb_route_ip -o link show dev "$_preferred_if" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
             case " $_all_tuns " in *" $_preferred_if "*) _first_up="$_preferred_if" ;; esac
         fi
         if [ "$_n" -eq 0 ]; then
@@ -5556,7 +6804,7 @@ else
         fi
 
         # Предупреждение, если выбранный туннель в состоянии DOWN
-        if ! ip -o link show dev "$VPN_IF" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+        if ! rb_route_ip -o link show dev "$VPN_IF" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
             echo "  ВНИМАНИЕ: туннель $VPN_IF в состоянии DOWN."
             printf "  Продолжить с ним? (y/N): "
             read _C
@@ -5565,7 +6813,7 @@ else
         fi
     fi
 
-    VPN_SRC=$(ip -4 -o addr show dev "$VPN_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+    VPN_SRC=$(rb_route_ip -4 -o addr show dev "$VPN_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
     if [ -z "$VPN_SRC" ]; then
         printf "  Введите IP туннеля $VPN_IF: "
         read VPN_SRC
@@ -5698,19 +6946,31 @@ try:
     d = json.loads(r.read())
     print('OK:' + d['result'].get('username', '') if d.get('ok') else 'FAIL_OTHER:bad response')
 except urllib.error.HTTPError as e:
-    print(f'FAIL_TOKEN:HTTP {e.code} {e.reason}')
-except urllib.error.URLError as e:
-    print(f'FAIL_NET:{e.reason}')
+    if e.code in (401, 404):
+        print(f"FAIL_TOKEN:HTTP {e.code}")
+    elif e.code == 429:
+        print("FAIL_RATE:HTTP 429")
+    elif 500 <= e.code < 600:
+        print(f"FAIL_SERVER:HTTP {e.code}")
+    else:
+        print(f"FAIL_OTHER:HTTP {e.code}")
+except urllib.error.URLError:
+    print("FAIL_NET")
 except Exception as e:
-    print(f'FAIL_OTHER:{type(e).__name__}:{e}')
+    print("FAIL_OTHER:" + type(e).__name__)
 PYEOF
 )
     case "$RES" in
         OK:*) BOT_USERNAME="${RES#OK:}"; echo "  ✅ Токен валиден. Бот: @${BOT_USERNAME}"; break ;;
         FAIL_TOKEN:*) echo "  ❌ Неверный токен: ${RES#FAIL_TOKEN:}" ;;
-        FAIL_NET:*)
-            echo "  ❌ Ошибка сети, не токена: ${RES#FAIL_NET:}"
-            echo '  Установка остановлена. Временные маршруты будут сняты.'
+        FAIL_RATE:*)
+            echo '  ⚠️ Telegram ограничил частоту запросов (HTTP 429). Повторите позже.'
+            exit 1 ;;
+        FAIL_SERVER:*)
+            echo "  ⚠️ Сбой сервера Telegram (${RES#FAIL_SERVER:}). Повторите позже."
+            exit 1 ;;
+        FAIL_NET)
+            echo '  ❌ Ошибка сети, а не токена. Проверьте маршрут Telegram.'
             exit 1 ;;
         *) echo "  ❌ Не удалось проверить токен: $RES"; exit 1 ;;
     esac
@@ -5781,10 +7041,11 @@ echo "  Дополнительно (Enter = по умолчанию)"
 echo "────────────────────────────────────────────"
 
 printf "Интервал опроса ndmc, сек [5]: "; read POLL
-[ -z "$POLL" ] && POLL=5
-
-printf "Heartbeat, сек (0 = выкл) [3600]: "; read HB
-[ -z "$HB" ] && HB=3600
+case "$POLL" in
+    ''|*[!0-9]*) POLL=5 ;;
+    *[1-9]*) ;;
+    *) POLL=5 ;;
+esac
 
 printf "Искать вендора по MAC (on/off) [on]: "; read VENDOR
 [ -z "$VENDOR" ] && VENDOR=on
@@ -5804,7 +7065,7 @@ if [ -f "$BASE_DIR/config.env" ]; then
     _rb_conf_tmp="$BASE_DIR/config.env.route-new.$$"
     # Удаляем все предыдущие определения ключей, включая дубликаты.
     # Остальные строки пользователя сохраняем дословно.
-    awk '!/^(USE_VPN|VPN_IF|VPN_SRC|TG_BOT_TOKEN|TG_CHAT_ID|ENABLED_MODULES)=/' \
+    awk '!/^(USE_VPN|VPN_IF|VPN_SRC|TG_BOT_TOKEN|TG_CHAT_ID|ENABLED_MODULES)=/ && !/^[[:space:]]*(export[[:space:]]+)?HEARTBEAT_INTERVAL[[:space:]]*=/' \
         "$BASE_DIR/config.env" > "$_rb_conf_tmp" || exit 1
     {
         printf "\nUSE_VPN='%s'\nVPN_IF='%s'\nVPN_SRC='%s'\n" \
@@ -5828,7 +7089,6 @@ ENABLED_MODULES='$ENABLED'
 
 # Net Watch
 POLL_INTERVAL=$POLL
-HEARTBEAT_INTERVAL=$HB
 VENDOR_LOOKUP=$VENDOR
 NDMC_PATH=/bin/ndmc
 
@@ -6008,47 +7268,11 @@ if [ "$USE_VPN" = "yes" ]; then
     /opt/etc/init.d/S97tgroutes start >/dev/null 2>&1 || true
 fi
 
-rm -f /var/run/routerbot.ready
-_RB_START_RC=0; /opt/etc/init.d/S98routerbot start || _RB_START_RC=$?
-_RB_READY=no
-_RB_WAIT=0
-while [ "$_RB_WAIT" -lt 45 ]; do
-    if [ -s /var/run/routerbot.ready ]; then
-        _rb_python_pid=$(cat /var/run/routerbot.ready 2>/dev/null || true)
-        case "$_rb_python_pid" in
-            ''|*[!0-9]*) : ;;
-            *)
-                if kill -0 "$_rb_python_pid" 2>/dev/null &&
-                   [ -r "/proc/$_rb_python_pid/cmdline" ] &&
-                   tr '\000' ' ' < "/proc/$_rb_python_pid/cmdline" | grep -q 'router_bot/main.py'; then
-                    # post_init происходит до начала polling: дадим процессу
-                    # пережить фактический запуск, а не доверимся только маркеру.
-                    sleep 3
-                    if kill -0 "$_rb_python_pid" 2>/dev/null &&
-                       [ ! -e /var/run/routerbot.giveup ] &&
-                       [ -r "/proc/$_rb_python_pid/cmdline" ] &&
-                       tr '\000' ' ' < "/proc/$_rb_python_pid/cmdline" | grep -q 'router_bot/main.py'; then
-                        _RB_READY=yes
-                        break
-                    fi
-                fi
-                ;;
-        esac
-    fi
-    [ -e /var/run/routerbot.giveup ] && break
-    sleep 1
-    _RB_WAIT=$((_RB_WAIT+1))
-done
-if [ "$_RB_READY" = yes ]; then
-    echo "✅ Router Bot инициализирован (Python PID $_rb_python_pid)"
-else
+rb_start_and_wait start || {
     echo "⚠️  Router Bot не запустился. Проверьте:"
     echo "     tail -50 $LOG_DIR/router_bot.log"
-    if [ "$_RB_START_RC" -ne 0 ]; then
-        echo "     (S98routerbot start вернул код $_RB_START_RC)"
-    fi
     exit 1
-fi
+}
 if [ -n "$NEW_VERSION" ]; then
     printf '%s\n' "$NEW_VERSION" > "$BASE_DIR/VERSION"
     echo "  → Версия: $NEW_VERSION"
@@ -6107,6 +7331,7 @@ cat > '/opt/router_bot/modules/awg_manager/actions.py' << 'RB_MODULES_AWG_MANAGE
 import json
 import os
 import subprocess
+from core.utils import confirmed_opkg_remove
 import shlex
 
 MCP_URL = 'http://127.0.0.1:2222/mcp'
@@ -6122,13 +7347,12 @@ AWG_REPO_CONF = '/opt/etc/opkg/awg_manager.conf'
 
 _INSTALL_REPO_SCRIPT = r'''
 set -eu
-ARCH="$(opkg print-architecture 2>/dev/null | awk '$1 == "arch" && $2 ~ /_kn$/ { print $2; exit }')"
-[ -n "$ARCH" ] || { echo "ERROR: не удалось определить архитектуру Entware (opkg print-architecture)" >&2; exit 20; }
-ARCH="${ARCH%_kn}"
+ARCH="$(PYTHONPATH=/opt/router_bot /opt/bin/python3 -c   "from core.utils import detect_entware_arch; print(detect_entware_arch(required_aliases=('mipsel-3.4_kn','mips-3.4_kn','aarch64-3.10_kn')))")" || exit 20
+[ -n "$ARCH" ] || { echo "ERROR: не подтверждена совместимая архитектура AWG Manager (_kn); настройки не изменены" >&2; exit 20; }
 case "$ARCH" in
-    mipsel-3.4) REPO_ARCH="mipsel-k3.4" ;;
-    mips-3.4) REPO_ARCH="mips-k3.4" ;;
-    aarch64-3.10) REPO_ARCH="aarch64-k3.10" ;;
+    mipselsf-k3.4) REPO_ARCH="mipsel-k3.4" ;;
+    mipssf-k3.4) REPO_ARCH="mips-k3.4" ;;
+    aarch64-k3.10) REPO_ARCH="aarch64-k3.10" ;;
     *) echo "ERROR: архитектура AWG Manager не поддерживается: $ARCH" >&2; exit 21 ;;
 esac
 REPO_URL="http://repo.hoaxisr.ru/$REPO_ARCH"
@@ -6142,10 +7366,7 @@ opkg install awg-manager
 '''
 INSTALL_CMD = "sh -c " + shlex.quote(_INSTALL_REPO_SCRIPT)
 
-UNINSTALL_CMD = (
-    'opkg remove '
-    'awg-manager 2>&1 || true'
-)
+UNINSTALL_CMD = confirmed_opkg_remove('awg-manager')
 
 SERVICE_START   = f'{INIT_SCRIPT} start 2>&1; sleep 2; {INIT_SCRIPT} status 2>&1'
 SERVICE_STOP    = f'{INIT_SCRIPT} stop 2>&1'
@@ -8998,23 +10219,33 @@ class AwgManagerModule(ModuleBase):
 
     # ================= Выполнение =================
 
-    async def _run_action(self, q, ctx, key, action):
-        import asyncio, os, pty, select, time, subprocess
+    async def _run_action(self, q, ctx, key, action, *, acknowledge=False):
+        import asyncio, errno, os, pty, select, time, subprocess
+        if self._running:
+            return await safe_query_answer(q, 'Операция уже выполняется. Дождитесь её завершения.', show_alert=True)
         self._running = True
 
-        self._status_msg_id = await ui_edit_q(
-            q,
-            f'{action["icon"]} <b>{action["title"]}</b>\n\n<pre>запуск...</pre>',
-            kb=InlineKeyboardMarkup([
-                [InlineKeyboardButton('\U0001f6d1 Отменить',
-                                      callback_data='awg_manager:main')],
-            ]),
-        )
+        try:
+            if acknowledge:
+                await safe_query_answer(q)
+            self._status_msg_id = await ui_edit_q(
+                q,
+                f'{action["icon"]} <b>{action["title"]}</b>\n\n<pre>запуск...</pre>',
+                kb=InlineKeyboardMarkup([
+                    [InlineKeyboardButton('\U0001f6d1 Отменить',
+                                          callback_data='awg_manager:main')],
+                ]),
+            )
+
+        except BaseException:
+            self._running = False
+            raise
 
         cmd = action['cmd']
 
         def _exec():
             master, slave = pty.openpty()
+            proc = None
             try:
                 proc = subprocess.Popen(
                     ['sh', '-c', cmd],
@@ -9023,60 +10254,60 @@ class AwgManagerModule(ModuleBase):
                     env={**os.environ, 'TERM': 'dumb'},
                 )
                 os.close(slave)
-                buf = b''
-                start = time.time()
-                while True:
-                    try:
-                        wpid, _ = os.waitpid(proc.pid, os.WNOHANG)
-                        if wpid == proc.pid:
-                            while True:
-                                r, _, _ = select.select([master], [], [], 0.2)
-                                if not r: break
-                                try:
-                                    data = os.read(master, 4096)
-                                except OSError:
-                                    break
-                                if not data: break
-                                buf += data
+                slave = None
+                buf = bytearray()
+                deadline = time.monotonic() + 300
+                while time.monotonic() < deadline:
+                    timeout = min(0.2, max(0, deadline - time.monotonic()))
+                    ready, _, _ = select.select([master], [], [], timeout)
+                    if not ready:
+                        if proc.poll() is not None:
                             break
-                    except ChildProcessError:
-                        break
-                    except Exception:
-                        pass
+                        continue
                     try:
-                        r, _, _ = select.select([master], [], [], 0.3)
-                        if r:
-                            try:
-                                data = os.read(master, 4096)
-                                if data: buf += data
-                            except OSError:
-                                break
-                    except Exception:
-                        pass
-                    if time.time() - start > 300:
-                        proc.kill()
+                        data = os.read(master, 4096)
+                    except OSError as e:
+                        if e.errno != errno.EIO:
+                            raise
+                        break  # Linux PTY: slave side closed.
+                    if not data:
                         break
+                    buf.extend(data)
+                    del buf[:-16000]
                 try:
-                    _, status = os.waitpid(proc.pid, 0)
-                    rc = os.waitstatus_to_exitcode(status)
-                except Exception:
-                    rc = -1
-                os.close(master)
+                    rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    return 'Время операции истекло.\n' + buf.decode('utf-8', errors='replace'), 124
                 return buf.decode('utf-8', errors='replace'), rc
             except Exception as e:
-                try:
-                    os.close(master)
-                except Exception:
-                    pass
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
                 return str(e), -1
+            finally:
+                os.close(master)
+                if slave is not None:
+                    os.close(slave)
 
         out, rc = await asyncio.to_thread(_exec)
-        self._running = False
+        unconfirmed = False
+        try:
+            if key == 'install' and rc == 0:
+                try:
+                    unconfirmed = not await asyncio.to_thread(is_installed)
+                except Exception:
+                    unconfirmed = True
+                    log.warning('Could not confirm installation', exc_info=True)
+        finally:
+            self._running = False
 
-        icon = '\u2705' if rc == 0 else '\u274c'
+        icon = '⚠️' if unconfirmed else ('✅' if rc == 0 else '❌')
+        status = 'установка не подтверждена' if unconfirmed else ('готово' if rc == 0 else 'не выполнено')
         tail = out[-3000:] if len(out) > 3000 else out
         text = (
-            f'{icon} <b>{action["title"]} завершено</b>\n'
+            f'{icon} <b>{action["title"]}: {status}</b>\n'
             f'<i>Код завершения: {rc}</i>\n\n'
             f'<pre>{_esc(tail)}</pre>'
         )
@@ -9147,7 +10378,8 @@ class AwgManagerModule(ModuleBase):
             await self._show_uninstall_menu(q, ctx)
             return
         if key == 'go':
-            await safe_query_answer(q)
+            if self._running:
+                return await safe_query_answer(q, 'Операция уже выполняется. Дождитесь её завершения.', show_alert=True)
             targets = existing_targets(UNINSTALL_TARGETS)
             cmd = collect_uninstall_cmd(targets, self._uninstall_opts, UNINSTALL_CMD)
             self._uninstall_opts = {}
@@ -9156,7 +10388,7 @@ class AwgManagerModule(ModuleBase):
                 'title': 'Удаление AWG Manager',
                 'cmd': cmd,
             }
-            await self._run_action(q, ctx, 'uninstall', action)
+            await self._run_action(q, ctx, 'uninstall', action, acknowledge=True)
             return
         await safe_query_answer(q)
 
@@ -9188,7 +10420,7 @@ class AwgManagerModule(ModuleBase):
         total = len(self._leftovers)
         for p in self._leftovers:
             safe = p.replace("'", "'\\''")
-            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}'")
+            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}' || exit $?")
         parts.append(f"echo '' ; echo 'Готово: удалено {total} элементов'")
         cmd = ' ; '.join(parts)
         self._leftovers = []
@@ -9210,10 +10442,11 @@ cat > '/opt/router_bot/modules/bird/actions.py' << 'RB_MODULES_BIRD_ACTIONS_PY_E
 """Действия модуля BIRD."""
 import os
 import subprocess
+from core.utils import confirmed_opkg_remove
 
 # --- Установка / удаление ---
 INSTALL_CMD = 'opkg update && opkg install bird2 bird2c'
-UNINSTALL_CMD = 'opkg remove bird2c bird2 2>&1'
+UNINSTALL_CMD = confirmed_opkg_remove('bird2c', 'bird2')
 
 # --- Управление сервисом ---
 SERVICE_START = '/opt/etc/init.d/S70bird start'
@@ -9491,6 +10724,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import MessageHandler, filters, ContextTypes
 
 from .actions import (
+    UNINSTALL_CMD,
     ACTIONS, BIRD_CONF, is_installed, is_running, get_version,
     get_status_short, BIRDC_CONFIGURE,
     UNINSTALL_TARGETS, existing_targets,
@@ -9856,7 +11090,7 @@ class BirdModule(ModuleBase):
         total = len(self._leftovers)
         for p in self._leftovers:
             safe = p.replace("'", "'\\''")
-            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}'")
+            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}' || exit $?")
         parts.append(f"echo '' ; echo 'Готово: удалено {total} элементов'")
         cmd = ' ; '.join(parts)
         self._leftovers = []
@@ -9913,36 +11147,40 @@ class BirdModule(ModuleBase):
             return
 
         if key == 'go':
-            await safe_query_answer(q)
-            targets = existing_targets(UNINSTALL_TARGETS)
-            base_cmd = ('opkg remove '
-                        'bird2c bird2 2>&1 || true')
-            cmd = collect_uninstall_cmd(targets, self._uninstall_opts, base_cmd)
-            self._uninstall_opts = {}
-
-            self._buf = b''
-            self._last_edit = 0.0
+            if self._running:
+                return await safe_query_answer(q, 'Операция уже выполняется. Дождитесь её завершения.', show_alert=True)
             self._running = True
-            self._last_action = 'uninstall'
-            self._status_msg_id = await ui_edit_q(
-                q,
-                '\U0001f5d1 <b>Удаление BIRD</b>\n\n<pre>запуск...</pre>',
-                kb=InlineKeyboardMarkup([
-                    [InlineKeyboardButton('\U0001f6d1 Отменить',
-                                          callback_data='bird:kill')],
-                ]),
-            )
+            try:
+                await safe_query_answer(q)
+                targets = existing_targets(UNINSTALL_TARGETS)
+                cmd = collect_uninstall_cmd(targets, self._uninstall_opts, UNINSTALL_CMD)
+                self._uninstall_opts = {}
 
-            pid, master = pty.fork()
-            if pid == 0:
-                try:
-                    os.environ['TERM'] = 'dumb'
-                    os.execv('/bin/sh', ['sh', '-c', cmd])
-                except Exception:
-                    os._exit(1)
-            self._proc_pid = pid
-            self._master = master
-            asyncio.create_task(self._reader_loop(ctx, pid, master))
+                self._buf = b''
+                self._last_edit = 0.0
+                self._last_action = 'uninstall'
+                self._status_msg_id = await ui_edit_q(
+                    q,
+                    '\U0001f5d1 <b>Удаление BIRD</b>\n\n<pre>запуск...</pre>',
+                    kb=InlineKeyboardMarkup([
+                        [InlineKeyboardButton('\U0001f6d1 Отменить',
+                                              callback_data='bird:kill')],
+                    ]),
+                )
+
+                pid, master = pty.fork()
+                if pid == 0:
+                    try:
+                        os.environ['TERM'] = 'dumb'
+                        os.execv('/bin/sh', ['sh', '-c', cmd])
+                    except Exception:
+                        os._exit(1)
+                self._proc_pid = pid
+                self._master = master
+                asyncio.create_task(self._reader_loop(ctx, pid, master))
+            except BaseException:
+                self._running = False
+                raise
             return
 
         await safe_query_answer(q)
@@ -10068,14 +11306,16 @@ class BirdModule(ModuleBase):
         except Exception as e:
             log.warning('nonblock failed: %s', e)
 
+        wait_status = None
         idle_start = time.time()
         proc_exited = False
         try:
             while True:
                 # Проверяем, жив ли ещё дочерний процесс
                 try:
-                    wpid, wstatus = os.waitpid(pid, os.WNOHANG)
+                    wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                     if wpid == pid:
+                        wait_status = observed_status
                         # Процесс мёртв — дочитываем остаток из master
                         self._drain_master(master)
                         proc_exited = True
@@ -10095,8 +11335,10 @@ class BirdModule(ModuleBase):
                     if time.time() - idle_start > 2.0:
                         # ещё раз проверим процесс
                         try:
-                            wpid, wstatus = os.waitpid(pid, os.WNOHANG)
+                            wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                             if wpid == pid:
+                                wait_status = observed_status
+                                self._drain_master(master)
                                 proc_exited = True
                                 break
                         except Exception:
@@ -10122,11 +11364,11 @@ class BirdModule(ModuleBase):
             self._master = None
 
         try:
-            _, status = os.waitpid(pid, 0)
-            rc = os.waitstatus_to_exitcode(status)
+            if wait_status is None:
+                _, wait_status = os.waitpid(pid, 0)
+            rc = os.waitstatus_to_exitcode(wait_status)
         except ChildProcessError:
-            # уже забрали статус раньше
-            rc = 0
+            rc = -1
         except Exception:
             rc = -1
         self._proc_pid = None
@@ -10187,12 +11429,15 @@ class BirdModule(ModuleBase):
                 new_lines.append(ln)
             text = '\n'.join(new_lines).strip()
 
-        offer_start = (
-            self._last_action == 'install'
-            and rc == 0
-            and (is_installed())
-            and not (is_running())
-        )
+        verify_install = rc == 0 and self._last_action == 'install'
+        installed = False
+        if verify_install:
+            try:
+                installed = bool(is_installed())
+            except Exception:
+                log.warning('Could not confirm installation', exc_info=True)
+        unconfirmed = verify_install and not installed
+        offer_start = installed and self._last_action == 'install' and not is_running()
         self._last_action = None
         icon = '\u2705' if rc == 0 else '\u274c'
 
@@ -10205,8 +11450,14 @@ class BirdModule(ModuleBase):
                 [InlineKeyboardButton('\u23ed Позже',
                                       callback_data='bird:main')],
             ])
+        elif unconfirmed:
+            header = '⚠️ <b>Установка не подтверждена</b> (exit code: 0)'
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton('⬅️ Назад', callback_data='bird:main')],
+            ])
         elif was_cleanup:
-            header = f'{icon} <b>Остатки удалены</b> (exit code: {rc})'
+            status = 'Остатки удалены' if rc == 0 else 'Не удалось удалить остатки'
+            header = f'{icon} <b>{status}</b> (exit code: {rc})'
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton('\u2b05\ufe0f Назад',
                                       callback_data='bird:main')],
@@ -10294,15 +11545,16 @@ mkdir -p '/opt/router_bot/modules/flashkeen'
 echo "  → /opt/router_bot/modules/flashkeen/actions.py"
 cat > '/opt/router_bot/modules/flashkeen/actions.py' << 'RB_MODULES_FLASHKEEN_ACTIONS_PY_EOF'
 """Действия модуля Flashkeen."""
+from core.utils import staged_shell_install
 
 INSTALL_CMD = (
-    'opkg update || true; '
-    'opkg install curl || true; '
-    'curl -fsSL https://raw.githubusercontent.com/miha75vu-bit/Flashkeen/main/install.sh | sh'
+    'if ! command -v curl >/dev/null 2>&1; then '
+    'opkg update || exit $?; opkg install curl || exit $?; fi; '
+    + staged_shell_install('https://raw.githubusercontent.com/miha75vu-bit/Flashkeen/main/install.sh')
 )
 
 # Локальное удаление без загрузки и запуска удалённого shell-скрипта от root.
-UNINSTALL_CMD = 'rm -f /opt/bin/f /opt/sbin/f /opt/bin/flashkeen /opt/sbin/flashkeen' 
+UNINSTALL_CMD = 'rm -f /opt/bin/f /opt/sbin/f /opt/bin/flashkeen /opt/sbin/flashkeen || exit $?'
 
 UPDATE_ENTWARE_CMD = 'opkg update && opkg upgrade'
 
@@ -10492,17 +11744,16 @@ class FlashkeenModule(ModuleBase):
         self._question_msg_id = None
         self._awaiting_yn = False
         self._last_action = None
-        self._uninstall_opts = {
-            'bin': True,
-            'configs': True,
-            'logs': True,
-        }
+        self._uninstall_opts = {}
+        self._uninstall_open = False
 
     async def startup(self, app):
         # Текстовые вводы направляет единый dispatcher в core/main.py.
         log.info('Flashkeen module started')
 
     async def on_leave(self):
+        self._uninstall_open = False
+        self._uninstall_opts = {}
         self._kill()
 
     def _kill(self):
@@ -10606,6 +11857,8 @@ class FlashkeenModule(ModuleBase):
 
     async def handle_callback(self, action, q, ctx):
         if action == 'main':
+            self._uninstall_open = False
+            self._uninstall_opts = {}
             await safe_query_answer(q)
             text, kb = self._build_card()
             try:
@@ -10620,6 +11873,12 @@ class FlashkeenModule(ModuleBase):
             return await self._do_cleanup(q, ctx)
 
         if action == 'ask:uninstall':
+            if self._running:
+                return await safe_query_answer(q, 'Дождитесь окончания операции', show_alert=True)
+            if not find_flashkeen():
+                return await safe_query_answer(q, 'Модуль не установлен', show_alert=True)
+            self._uninstall_opts = {}
+            self._uninstall_open = True
             await safe_query_answer(q)
             return await self._show_uninstall_menu(q, ctx)
 
@@ -10657,6 +11916,9 @@ class FlashkeenModule(ModuleBase):
 
         if action.startswith('go:'):
             key = action[3:]
+            if key == 'uninstall':
+                await safe_query_answer(q, 'Откройте меню удаления заново', show_alert=True)
+                return
             await safe_query_answer(q)
             cmds = {
                 'install': INSTALL_CMD,
@@ -10756,6 +12018,8 @@ class FlashkeenModule(ModuleBase):
             log.warning('send leftovers failed: %s', e)
 
     async def _do_cleanup(self, q, ctx):
+        if self._running:
+            return await safe_query_answer(q, 'Дождитесь окончания операции', show_alert=True)
         if not getattr(self, '_leftovers', None):
             await safe_query_answer(q, 'Нечего удалять', show_alert=True)
             return
@@ -10764,7 +12028,7 @@ class FlashkeenModule(ModuleBase):
         total = len(self._leftovers)
         for p in self._leftovers:
             safe = p.replace("'", "'\\''")
-            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}'")
+            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}' || exit $?")
         parts.append(f"echo '' ; echo 'Готово: удалено {total} элементов'")
         cmd = ' ; '.join(parts)
         self._leftovers = []
@@ -10797,7 +12061,8 @@ class FlashkeenModule(ModuleBase):
     # ================= меню удаления =================
 
     async def _show_uninstall_menu(self, q, ctx):
-        targets = existing_targets(UNINSTALL_TARGETS)
+        targets = [t for t in existing_targets(UNINSTALL_TARGETS)
+                   if t['key'] != 'bin']
         self._uninstall_opts = sync_opts(targets, self._uninstall_opts)
 
         text, kb = build_uninstall_menu(
@@ -10815,6 +12080,14 @@ class FlashkeenModule(ModuleBase):
             if 'not modified' not in str(e).lower():
                 raise
     async def _handle_opt(self, q, ctx, key):
+        if self._running:
+            return await safe_query_answer(q, 'Дождитесь окончания операции', show_alert=True)
+        if not self._uninstall_open:
+            return await safe_query_answer(q, 'Откройте меню удаления заново', show_alert=True)
+        if key == 'go' and not find_flashkeen():
+            self._uninstall_open = False
+            self._uninstall_opts = {}
+            return await safe_query_answer(q, 'Модуль уже не установлен', show_alert=True)
         if key in self._uninstall_opts:
             toggle_opt(self._uninstall_opts, key)
             state = 'вкл' if self._uninstall_opts[key] else 'выкл'
@@ -10823,8 +12096,11 @@ class FlashkeenModule(ModuleBase):
             return
 
         if key == 'go':
+            self._uninstall_open = False
+            self._running = True
             await safe_query_answer(q)
-            targets = existing_targets(UNINSTALL_TARGETS)
+            targets = [t for t in existing_targets(UNINSTALL_TARGETS)
+                       if t['key'] != 'bin']
             base_cmd = UNINSTALL_CMD
             cmd = collect_uninstall_cmd(targets, self._uninstall_opts, base_cmd)
             self._uninstall_opts = {}
@@ -10911,6 +12187,7 @@ class FlashkeenModule(ModuleBase):
         except Exception as e:
             log.warning('set nonblock failed: %s', e)
 
+        wait_status = None
         idle_start = time.time()
         start_time = time.time()
         timeout_total = 180
@@ -10925,8 +12202,9 @@ class FlashkeenModule(ModuleBase):
                     self._buf += b'\n[!] Timeout: process killed\n'
                     break
                 try:
-                    wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                    wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                     if wpid == pid:
+                        wait_status = observed_status
                         self._drain_master(master)
                         break
                 except ChildProcessError:
@@ -10941,8 +12219,9 @@ class FlashkeenModule(ModuleBase):
                 except BlockingIOError:
                     if time.time() - idle_start > 2.0:
                         try:
-                            wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                            wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                             if wpid == pid:
+                                wait_status = observed_status
                                 self._drain_master(master)
                                 break
                         except Exception:
@@ -10969,10 +12248,11 @@ class FlashkeenModule(ModuleBase):
                 pass
             self._master = None
         try:
-            _, status = os.waitpid(pid, 0)
-            rc = os.waitstatus_to_exitcode(status)
+            if wait_status is None:
+                _, wait_status = os.waitpid(pid, 0)
+            rc = os.waitstatus_to_exitcode(wait_status)
         except ChildProcessError:
-            rc = 0
+            rc = -1
         except Exception:
             rc = -1
         self._proc_pid = None
@@ -11081,11 +12361,15 @@ class FlashkeenModule(ModuleBase):
                 new_lines.append(ln)
             text = '\n'.join(new_lines).strip()
 
-        offer_start = (
-            self._last_action == 'install'
-            and rc == 0
-            and find_flashkeen()
-        )
+        verify_install = rc == 0 and self._last_action == 'install'
+        installed = False
+        if verify_install:
+            try:
+                installed = bool(find_flashkeen())
+            except Exception:
+                log.warning('Could not confirm installation', exc_info=True)
+        unconfirmed = verify_install and not installed
+        offer_start = installed and self._last_action == 'install' and True
         self._last_action = None
 
         icon = '\u2705' if rc == 0 else '\u274c'
@@ -11125,8 +12409,14 @@ class FlashkeenModule(ModuleBase):
                 [InlineKeyboardButton('\u23ed Позже',
                                       callback_data='flashkeen:main')],
             ])
+        elif unconfirmed:
+            header = '⚠️ <b>Установка не подтверждена</b> (exit code: 0)'
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton('⬅️ Назад', callback_data='flashkeen:main')],
+            ])
         elif was_cleanup:
-            header = f'{icon} <b>Остатки удалены</b> (exit code: {rc})'
+            status = 'Остатки удалены' if rc == 0 else 'Не удалось удалить остатки'
+            header = f'{icon} <b>{status}</b> (exit code: {rc})'
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton('\u2b05\ufe0f Назад',
                                       callback_data='flashkeen:main')],
@@ -11195,12 +12485,14 @@ class FlashkeenModule(ModuleBase):
             log.warning('set nonblock failed: %s', e)
 
         log.info('interactive reader started')
+        wait_status = None
         idle_start = time.time()
         try:
             while True:
                 try:
-                    wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                    wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                     if wpid == pid:
+                        wait_status = observed_status
                         self._drain_master(master)
                         break
                 except ChildProcessError:
@@ -11215,8 +12507,9 @@ class FlashkeenModule(ModuleBase):
                 except BlockingIOError:
                     if time.time() - idle_start > 2.0:
                         try:
-                            wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                            wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                             if wpid == pid:
+                                wait_status = observed_status
                                 self._drain_master(master)
                                 break
                         except Exception:
@@ -11242,10 +12535,11 @@ class FlashkeenModule(ModuleBase):
             self._master = None
         log.info('interactive reader finished, buf=%d bytes', len(self._buf))
         try:
-            _, status = os.waitpid(pid, 0)
-            rc = os.waitstatus_to_exitcode(status)
+            if wait_status is None:
+                _, wait_status = os.waitpid(pid, 0)
+            rc = os.waitstatus_to_exitcode(wait_status)
         except ChildProcessError:
-            rc = 0
+            rc = -1
         except Exception:
             rc = -1
         self._proc_pid = None
@@ -11370,8 +12664,9 @@ INSTALL_CMD = (
 
 # Обновлять только установленные компоненты HydraRoute (формируется динамически).
 UPDATE_CMD = 'opkg update && opkg upgrade hrneo hrweb'
-UNINSTALL_FULL_CMD = 'opkg remove hrneo hrweb'
-UNINSTALL_STD_CMD = 'opkg remove hrneo'
+from core.utils import confirmed_opkg_remove, confirmed_opkg_remove_batch
+UNINSTALL_STD_CMD = confirmed_opkg_remove('hrneo')
+UNINSTALL_FULL_CMD = confirmed_opkg_remove_batch('hrneo', 'hrweb')
 CMD_VERSION = '/opt/bin/hrneo --version'
 CMD_HELP = '/opt/bin/hrneo --help'
 HR_DIR = '/opt/etc/HydraRoute'
@@ -13008,28 +14303,39 @@ class NeoUI:
         self._remember(m.DOMAIN_NAME)
         items = [(name, entry['enabled'])
                  for entry in group['entries'] for name in entry['domains']]
-        page = max(0, min(page, (max(len(items),1)-1)//20))
         display_name = group['name'] or ('Без названия: ' + group['entries'][0]['first_domain'])
+        active = sum(e['enabled'] for e in group['entries'])
+
+        def heading(number, total):
+            return ['🌐 <b>' + esc(display_name[:120]) + '</b>',
+                    f'Строк правил: {len(group["entries"])} · активных: {active}',
+                    f'Доменов: {len(items)} · страница {number}/{total}',
+                    '', '<b>Домены:</b>']
+
+        # Reserve enough for the largest possible page counters. Assign each
+        # row once, including rows that cannot fit on the previous page.
+        upper = max(1, len(items))
+        head_len = len('\n'.join(heading(upper, upper)))
+        pages = [[]]
+        used = head_len
+        for name, enabled in items:
+            # DNS names fit as-is. Also bound malformed legacy file entries.
+            label = name if len(name) <= 300 else name[:300] + '…'
+            part = ('• ' if enabled else '⏸ ') + '<code>' + esc(label) + '</code>'
+            cost = len(part) + 1
+            if len(pages[-1]) >= 20 or used + cost > 3100:
+                pages.append([])
+                used = head_len
+            pages[-1].append(part)
+            used += cost
+
+        page = max(0, min(page, len(pages)-1))
         self._domain_detail_page = page
         self._current_view = f'd:page:{group_id}:{page}'
-        active = sum(e['enabled'] for e in group['entries'])
-        lines = ['🌐 <b>' + esc(display_name[:120]) + '</b>',
-                 f'Строк правил: {len(group["entries"])} · активных: {active}',
-                 f'Доменов: {len(items)} · страница {page+1}/{max(1,(len(items)+19)//20)}',
-                 '', '<b>Домены:</b>']
-        used = len('\n'.join(lines))
-        visible = 0
-        for name, enabled in items[page*20:page*20+20]:
-            part = ('• ' if enabled else '⏸ ') + '<code>' + esc(name) + '</code>'
-            if used + len(part) > 3100: break
-            lines.append(part)
-            used += len(part) + 1
-            visible += 1
-        if visible < min(20, len(items)-page*20):
-            lines.append('…остальные записи находятся в domain.conf')
+        lines = heading(page+1, len(pages)) + pages[page]
         nav = []
         if page: nav.append(btn('◀', f'd:page:{group_id}:{page-1}'))
-        if (page+1)*20 < len(items): nav.append(btn('▶', f'd:page:{group_id}:{page+1}'))
+        if page+1 < len(pages): nav.append(btn('▶', f'd:page:{group_id}:{page+1}'))
         buttons = []
         if nav: buttons.append(nav)
         buttons.extend([
@@ -13078,9 +14384,9 @@ class NeoUI:
         header = block['header']
         items = block['entries']
         name = header['name'] or ('Без названия: ' + header['target'])
+        page = max(0, min(page, (max(len(items), 1)-1)//16))
         self._cidr_detail_page = page
         self._current_view = f'c:page:{block_index}:{page}'
-        page = max(0, min(page, (max(len(items), 1)-1)//16))
         lines = ['🧩 <b>' + esc(name[:120]) + '</b>',
                  'Состояние: ' + ('✅ включён' if header['enabled'] else '⏸ отключён'),
                  'Политика: <code>' + esc(header['target']) + '</code>',
@@ -13552,7 +14858,7 @@ class NeoUI:
                 idx = int(a.split(':')[-1])
                 if idx < 0 or idx >= len(self._backup_names): raise ValueError('Копия устарела')
                 name = self._backup_names[idx]
-                file = name.split('.')[0] if False else name.rsplit('.',2)[0]
+                file = name.rsplit('.',2)[0]
                 backup_content = (m.BACKUP_HOME / name).read_text(encoding='utf-8')
                 self._remember(file)
                 await self._propose(q, file, lambda _: backup_content.splitlines(keepends=True),
@@ -13738,7 +15044,7 @@ from .neo_ui import NeoUI
 
 from .actions import (
     ACTIONS, is_installed, is_running, get_installed_version,
-    UNINSTALL_TARGETS, SCAN_PATTERNS,
+    UNINSTALL_TARGETS, SCAN_PATTERNS, UNINSTALL_STD_CMD, UNINSTALL_FULL_CMD,
     get_hr_web_url, get_router_ip, get_versions, check_updates,
     load_last_seen, save_last_seen, get_update_status,
 )
@@ -14210,7 +15516,7 @@ class HydraRouteModule(ModuleBase):
         total = len(self._leftovers)
         for p in self._leftovers:
             safe = p.replace("'", "'\\''")
-            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}'")
+            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}' || exit $?")
         parts.append(f"echo '' ; echo 'Готово: удалено {total} элементов'")
         cmd = ' ; '.join(parts)
         self._leftovers = []
@@ -14265,34 +15571,40 @@ class HydraRouteModule(ModuleBase):
             return
 
         if key == 'go':
-            await safe_query_answer(q)
-            targets = existing_targets(UNINSTALL_TARGETS)
-            base_cmd = ('opkg remove hrneo' if getattr(self, '_uninstall_mode', 'full') == 'std'
-                        else 'opkg remove hrneo hrweb')
-            cmd = collect_uninstall_cmd(targets if getattr(self, '_uninstall_mode', 'full') == 'full' else [],
-                                        self._uninstall_opts, base_cmd)
-            self._uninstall_opts = {}
-
+            if self._running:
+                return await safe_query_answer(q, 'Операция уже выполняется. Дождитесь её завершения.', show_alert=True)
             self._running = True
-            self._last_action = 'uninstall'
-            self._awaiting_answer = False
-            action = {
-                'icon': '🗑',
-                'title': 'Удаление HydraRoute',
-                'cmd': cmd,
-            }
-            msg = await ctx.bot.send_message(
-                chat_id=self.chat_id,
-                text='🗑 <b>Удаление HydraRoute</b>\n\n<pre>запуск...</pre>',
-                parse_mode='HTML',
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton('🛑 Отменить',
-                                          callback_data='hydraroute:kill')],
-                ]),
-            )
-            self._status_msg_id = msg.message_id
-            set_last_msg(self.chat_id, msg.message_id)
-            asyncio.create_task(self._run_action(ctx, action))
+            try:
+                await safe_query_answer(q)
+                targets = existing_targets(UNINSTALL_TARGETS)
+                base_cmd = (UNINSTALL_STD_CMD if getattr(self, '_uninstall_mode', 'full') == 'std'
+                            else UNINSTALL_FULL_CMD)
+                cmd = collect_uninstall_cmd(targets if getattr(self, '_uninstall_mode', 'full') == 'full' else [],
+                                            self._uninstall_opts, base_cmd)
+                self._uninstall_opts = {}
+
+                self._last_action = 'uninstall'
+                self._awaiting_answer = False
+                action = {
+                    'icon': '🗑',
+                    'title': 'Удаление HydraRoute',
+                    'cmd': cmd,
+                }
+                msg = await ctx.bot.send_message(
+                    chat_id=self.chat_id,
+                    text='🗑 <b>Удаление HydraRoute</b>\n\n<pre>запуск...</pre>',
+                    parse_mode='HTML',
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton('🛑 Отменить',
+                                              callback_data='hydraroute:kill')],
+                    ]),
+                )
+                self._status_msg_id = msg.message_id
+                set_last_msg(self.chat_id, msg.message_id)
+                asyncio.create_task(self._run_action(ctx, action))
+            except BaseException:
+                self._running = False
+                raise
             return
 
         await safe_query_answer(q)
@@ -14625,7 +15937,15 @@ class HydraRouteModule(ModuleBase):
                 new_lines.append(ln)
             text = '\n'.join(new_lines).strip()
 
-        offer_start = (getattr(self, '_last_action', None) == 'install' and rc == 0 and is_installed())
+        verify_install = rc == 0 and self._last_action == 'install'
+        installed = False
+        if verify_install:
+            try:
+                installed = bool(is_installed())
+            except Exception:
+                log.warning('Could not confirm installation', exc_info=True)
+        unconfirmed = verify_install and not installed
+        offer_start = installed
         self._last_action = None
 
         if self._question_msg_id:
@@ -14700,7 +16020,7 @@ class HydraRouteModule(ModuleBase):
         if self._status_msg_id:
             if was_cleanup: m1_title = '🗑 <b>Удаление остатков</b>'
             elif was_uninstall: m1_title = '🗑 <b>Удаление HydraRoute</b>'
-            elif offer_start: m1_title = '📦 <b>Установка HydraRoute</b>'
+            elif verify_install: m1_title = '📦 <b>Установка HydraRoute</b>'
             else: m1_title = '⚙️ <b>Операция</b>'
             tail_m1 = text[-3500:] if len(text) > 3500 else text
             try:
@@ -14715,8 +16035,14 @@ class HydraRouteModule(ModuleBase):
         if offer_start:
             header = f'{icon} <b>Установка HydraRoute завершена</b>\n<i>exit code: {rc}</i>'
             kb = InlineKeyboardMarkup([[InlineKeyboardButton('⬅️ Назад', callback_data='hydraroute:main')]])
+        elif unconfirmed:
+            header = '⚠️ <b>Установка не подтверждена</b> (exit code: 0)'
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton('⬅️ Назад', callback_data='hydraroute:main')],
+            ])
         elif was_cleanup:
-            header = f'{icon} <b>Остатки удалены</b> (exit code: {rc})'
+            status = 'Остатки удалены' if rc == 0 else 'Не удалось удалить остатки'
+            header = f'{icon} <b>{status}</b> (exit code: {rc})'
             kb = InlineKeyboardMarkup([[InlineKeyboardButton('⬅️ Назад', callback_data='hydraroute:main')]])
         else:
             header = f'{icon} <b>Завершено</b> (exit code: {rc})'
@@ -14744,6 +16070,7 @@ cat > '/opt/router_bot/modules/keen_pbr/actions.py' << 'RB_MODULES_KEEN_PBR_ACTI
 """Действия модуля keen-pbr."""
 import os
 import subprocess
+from core.utils import confirmed_opkg_remove
 
 # --- Установка / удаление ---
 INSTALL_CMD = (
@@ -14755,10 +16082,7 @@ INSTALL_CMD = (
     'sh install.sh'
 )
 
-UNINSTALL_CMD = (
-    'opkg remove '
-    'keen-pbr 2>&1 || true'
-)
+UNINSTALL_CMD = confirmed_opkg_remove('keen-pbr')
 
 # --- Управление сервисом ---
 SERVICE_START = '/opt/etc/init.d/S99keen-pbr start'
@@ -15364,14 +16688,43 @@ class KeenPbrModule(ModuleBase):
         if not text.strip():
             return
 
+        try:
+            import yaml
+        except ImportError:
+            await update.message.reply_text(
+                '❌ Проверка YAML недоступна (нет PyYAML). Рабочий конфиг не изменён.')
+            return
+        try:
+            parsed = yaml.safe_load(text)
+        except (yaml.YAMLError, ValueError, RecursionError):
+            await update.message.reply_text('❌ Некорректный YAML. Исправьте текст и отправьте снова.')
+            return
+        if not isinstance(parsed, dict):
+            await update.message.reply_text('❌ Конфиг YAML должен содержать объект ключ—значение.')
+            return
+
         cfg_path = get_config_path()
+        staged = None
         try:
             import shutil
-            if os.path.exists(cfg_path):
-                shutil.copy(cfg_path, cfg_path + '.bak')
-            os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
-            with open(cfg_path, 'w') as f:
+            import stat
+            import tempfile
+            # Preserve the configured symlink, if any, and stage on the
+            # same filesystem so a failed write cannot truncate live YAML.
+            live_path = os.path.realpath(cfg_path)
+            parent = os.path.dirname(live_path)
+            os.makedirs(parent, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode='w', dir=parent, prefix='.keen-pbr-', delete=False) as f:
+                staged = f.name
+                if os.path.exists(live_path):
+                    os.fchmod(f.fileno(), stat.S_IMODE(os.stat(live_path).st_mode))
                 f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.exists(live_path):
+                shutil.copy(cfg_path, cfg_path + '.bak')
+            os.replace(staged, live_path)
+            staged = None
             self._editing = False
             await update.message.reply_text(
                 f'✅ Конфиг сохранён: <code>{_esc(cfg_path)}</code>\n'
@@ -15391,6 +16744,14 @@ class KeenPbrModule(ModuleBase):
             self._editing = False
             log.exception('save keen-pbr config failed: %s', e)
             await update.message.reply_text(f'❌ Не удалось сохранить: {e}')
+        finally:
+            if staged is not None:
+                try:
+                    os.unlink(staged)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    log.warning('could not remove staged Keen-PBR config', exc_info=True)
 
     # ================= запуск =================
 
@@ -15450,6 +16811,7 @@ class KeenPbrModule(ModuleBase):
         except Exception as e:
             log.warning('nonblock failed: %s', e)
 
+        wait_status = None
         idle_start = time.time()
         start_time = time.time()
         timeout_total = 180
@@ -15464,8 +16826,9 @@ class KeenPbrModule(ModuleBase):
                     self._buf += b'\n[!] Timeout: process killed\n'
                     break
                 try:
-                    wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                    wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                     if wpid == pid:
+                        wait_status = observed_status
                         self._buf += self._drain_master(master)
                         break
                 except ChildProcessError:
@@ -15480,8 +16843,9 @@ class KeenPbrModule(ModuleBase):
                 except BlockingIOError:
                     if time.time() - idle_start > 2.0:
                         try:
-                            wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                            wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                             if wpid == pid:
+                                wait_status = observed_status
                                 self._buf += self._drain_master(master)
                                 break
                         except Exception:
@@ -15507,10 +16871,11 @@ class KeenPbrModule(ModuleBase):
             self._master = None
 
         try:
-            _, status = os.waitpid(pid, 0)
-            rc = os.waitstatus_to_exitcode(status)
+            if wait_status is None:
+                _, wait_status = os.waitpid(pid, 0)
+            rc = os.waitstatus_to_exitcode(wait_status)
         except ChildProcessError:
-            rc = 0
+            rc = -1
         except Exception:
             rc = -1
         self._proc_pid = None
@@ -15562,12 +16927,15 @@ class KeenPbrModule(ModuleBase):
                 new_lines.append(ln)
             text = '\n'.join(new_lines).strip()
 
-        offer_start = (
-            self._last_action == 'install'
-            and rc == 0
-            and (is_installed())
-            and not (is_running())
-        )
+        verify_install = rc == 0 and self._last_action == 'install'
+        installed = False
+        if verify_install:
+            try:
+                installed = bool(is_installed())
+            except Exception:
+                log.warning('Could not confirm installation', exc_info=True)
+        unconfirmed = verify_install and not installed
+        offer_start = installed and not is_running()
         self._last_action = None
         icon = '\u2705' if rc == 0 else '\u274c'
 
@@ -15580,8 +16948,14 @@ class KeenPbrModule(ModuleBase):
                 [InlineKeyboardButton('\u23ed Позже',
                                       callback_data='keen_pbr:main')],
             ])
+        elif unconfirmed:
+            header = '⚠️ <b>Установка не подтверждена</b> (exit code: 0)'
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton('⬅️ Назад', callback_data='keen_pbr:main')],
+            ])
         elif was_cleanup:
-            header = f'{icon} <b>Остатки удалены</b> (exit code: {rc})'
+            status = 'Остатки удалены' if rc == 0 else 'Не удалось удалить остатки'
+            header = f'{icon} <b>{status}</b> (exit code: {rc})'
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton('\u2b05\ufe0f Назад',
                                       callback_data='keen_pbr:main')],
@@ -15666,33 +17040,39 @@ class KeenPbrModule(ModuleBase):
             return
 
         if key == 'go':
-            await safe_query_answer(q)
-            targets = existing_targets(UNINSTALL_TARGETS)
-            cmd = collect_uninstall_cmd(targets, self._uninstall_opts, UNINSTALL_CMD)
-            self._uninstall_opts = {}
-
-            self._buf = b''
-            self._last_edit = 0.0
+            if self._running:
+                return await safe_query_answer(q, 'Операция уже выполняется. Дождитесь её завершения.', show_alert=True)
             self._running = True
-            self._last_action = 'uninstall'
-            self._status_msg_id = await ui_edit_q(
-                q,
-                '\U0001f5d1 <b>Удаление keen-pbr</b>\n\n<pre>запуск...</pre>',
-                kb=InlineKeyboardMarkup([
-                    [InlineKeyboardButton('\U0001f6d1 Отменить',
-                                          callback_data='keen_pbr:kill')],
-                ]),
-            )
-            pid, master = pty.fork()
-            if pid == 0:
-                try:
-                    os.environ['TERM'] = 'dumb'
-                    os.execv('/bin/sh', ['sh', '-c', cmd])
-                except Exception:
-                    os._exit(1)
-            self._proc_pid = pid
-            self._master = master
-            asyncio.create_task(self._reader_loop(ctx, pid, master))
+            try:
+                await safe_query_answer(q)
+                targets = existing_targets(UNINSTALL_TARGETS)
+                cmd = collect_uninstall_cmd(targets, self._uninstall_opts, UNINSTALL_CMD)
+                self._uninstall_opts = {}
+
+                self._buf = b''
+                self._last_edit = 0.0
+                self._last_action = 'uninstall'
+                self._status_msg_id = await ui_edit_q(
+                    q,
+                    '\U0001f5d1 <b>Удаление keen-pbr</b>\n\n<pre>запуск...</pre>',
+                    kb=InlineKeyboardMarkup([
+                        [InlineKeyboardButton('\U0001f6d1 Отменить',
+                                              callback_data='keen_pbr:kill')],
+                    ]),
+                )
+                pid, master = pty.fork()
+                if pid == 0:
+                    try:
+                        os.environ['TERM'] = 'dumb'
+                        os.execv('/bin/sh', ['sh', '-c', cmd])
+                    except Exception:
+                        os._exit(1)
+                self._proc_pid = pid
+                self._master = master
+                asyncio.create_task(self._reader_loop(ctx, pid, master))
+            except BaseException:
+                self._running = False
+                raise
             return
 
         await safe_query_answer(q)
@@ -15727,7 +17107,7 @@ class KeenPbrModule(ModuleBase):
         total = len(self._leftovers)
         for p in self._leftovers:
             safe = p.replace("'", "'\\''")
-            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}'")
+            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}' || exit $?")
         parts.append(f"echo '' ; echo 'Готово: удалено {total} элементов'")
         cmd = ' ; '.join(parts)
         self._leftovers = []
@@ -15768,12 +17148,31 @@ import os
 import subprocess
 
 # --- Установка / удаление ---
-INSTALL_CMD = (
-    'curl -fsSL https://raw.githubusercontent.com/spatiumstas/feedly/main/add-repo.sh | sh && '
-    'opkg update && opkg install tg-ws-proxy'
+_REPO_STAGE = (
+    '_rb_mt_repo=$(mktemp "${TMPDIR:-/tmp}/rb-mtproxy.XXXXXX") || exit $?; '
+    'trap \'rm -f "$_rb_mt_repo"\' 0; '
+    'trap \'exit 129\' HUP; trap \'exit 130\' INT; trap \'exit 143\' TERM; '
+    'curl -fsSL https://raw.githubusercontent.com/spatiumstas/feedly/main/add-repo.sh '
+    '-o "$_rb_mt_repo" || exit $?; '
+    '[ -s "$_rb_mt_repo" ] || { echo "MTProxy: empty repository script" >&2; exit 1; }; '
+    'sh -n "$_rb_mt_repo" || exit $?; '
 )
+_REPO_APPLY = 'sh "$_rb_mt_repo" && opkg update && opkg install tg-ws-proxy'
+INSTALL_CMD = '( ' + _REPO_STAGE + _REPO_APPLY + ' )'
 UNINSTALL_CMD = (
-    'opkg remove tg-ws-proxy 2>&1 || true'
+    '_rb_installed=$(opkg list-installed) || exit $?; '
+    'if printf "%s\\n" "$_rb_installed" | grep -q "^tg-ws-proxy[[:space:]]"; then '
+    'opkg remove tg-ws-proxy 2>&1 || exit $?; '
+    '_rb_remaining=$(opkg list-installed) || exit $?; '
+    'if printf "%s\\n" "$_rb_remaining" | grep -q "^tg-ws-proxy[[:space:]]"; then '
+    'echo "tg-ws-proxy: package is still installed" >&2; exit 1; fi; '
+    'else echo "tg-ws-proxy: package already absent"; fi'
+)
+
+REINSTALL_CMD = (
+    '( ' + _REPO_STAGE + UNINSTALL_CMD + '; '
+    'rm -f /opt/bin/tg-ws-proxy /opt/etc/init.d/S99tg-ws-proxy || exit $?; '
+    + _REPO_APPLY + ' )'
 )
 
 # --- Управление сервисом ---
@@ -15954,10 +17353,7 @@ ACTIONS = {
         'title': 'Переустановка MTProxy',
         'icon': '🔧',
         'desc': 'Удаление повреждённых файлов и установка пакета заново.',
-        'cmd': 'opkg remove tg-ws-proxy 2>&1 || true ; '
-               'rm -f /opt/bin/tg-ws-proxy /opt/etc/init.d/S99tg-ws-proxy ; '
-               'curl -fsSL https://raw.githubusercontent.com/spatiumstas/feedly/main/add-repo.sh | sh && '
-               'opkg update && opkg install tg-ws-proxy'
+        'cmd': REINSTALL_CMD,
     },
     'uninstall': {
         'title': 'Удаление MTProxy',
@@ -16053,7 +17449,7 @@ import re
 import time
 
 from telegram import (
-    InlineKeyboardButton, InlineKeyboardMarkup, Update,
+    CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Update,
 )
 from telegram.ext import MessageHandler, filters, ContextTypes
 
@@ -16140,6 +17536,7 @@ class MTProxyModule(ModuleBase):
         self._last_edit = 0.0
         self._last_action = None
         self._uninstall_opts = {}
+        self._uninstall_open = False
         self._leftovers = []
         self._editing = False
 
@@ -16148,6 +17545,8 @@ class MTProxyModule(ModuleBase):
         log.info('MTProxy module started')
 
     async def on_leave(self):
+        self._uninstall_open = False
+        self._uninstall_opts = {}
         self._kill()
         self._editing = False
 
@@ -16294,6 +17693,8 @@ class MTProxyModule(ModuleBase):
 
     async def handle_callback(self, action, q, ctx):
         if action == 'main':
+            self._uninstall_open = False
+            self._uninstall_opts = {}
             await safe_query_answer(q)
             self._editing = False
             text, kb = self._build_card()
@@ -16322,10 +17723,6 @@ class MTProxyModule(ModuleBase):
             await safe_query_answer(q)
             return await self._do_cleanup(q, ctx)
 
-        if action == 'noop':
-            await safe_query_answer(q, '✅ Ссылка скопирована')
-            return
-
         if action == 'show_link':
             await safe_query_answer(q)
             return await self._show_link(q, ctx)
@@ -16336,6 +17733,12 @@ class MTProxyModule(ModuleBase):
             return
 
         if action == 'ask:uninstall':
+            if self._running:
+                return await safe_query_answer(q, 'Дождитесь окончания операции', show_alert=True)
+            if not (is_installed() or is_broken()):
+                return await safe_query_answer(q, 'Модуль не установлен', show_alert=True)
+            self._uninstall_opts = {}
+            self._uninstall_open = True
             await safe_query_answer(q)
             return await self._show_uninstall_menu(q, ctx)
 
@@ -16369,6 +17772,9 @@ class MTProxyModule(ModuleBase):
 
         if action.startswith('go:'):
             key = action[3:]
+            if key == 'uninstall':
+                await safe_query_answer(q, 'Откройте меню удаления заново', show_alert=True)
+                return
             await safe_query_answer(q)
             a = ACTIONS.get(key)
             if not a:
@@ -16397,15 +17803,11 @@ class MTProxyModule(ModuleBase):
                 'Затем откройте её в Telegram.</i>',
             ]
             rows = []
-            # Кнопка «Скопировать ссылку» (Bot API 7.11+, PTB 21.10+)
-            try:
+            if len(link) <= 256:
                 rows.append([InlineKeyboardButton(
                     '\U0001f4cb Скопировать ссылку',
-                    callback_data='mtproxy:noop',
-                    copy_text=link,
+                    copy_text=CopyTextButton(text=link),
                 )])
-            except TypeError:
-                pass
             rows.append([InlineKeyboardButton(
                 '\u2b05\ufe0f Назад', callback_data='mtproxy:main')])
             kb = InlineKeyboardMarkup(rows)
@@ -16582,6 +17984,7 @@ class MTProxyModule(ModuleBase):
         except Exception as e:
             log.warning('nonblock failed: %s', e)
 
+        wait_status = None
         idle_start = time.time()
         start_time = time.time()
         timeout_total = 180
@@ -16596,8 +17999,9 @@ class MTProxyModule(ModuleBase):
                     self._buf += b'\n[!] Timeout: process killed\n'
                     break
                 try:
-                    wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                    wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                     if wpid == pid:
+                        wait_status = observed_status
                         self._buf += self._drain_master(master)
                         break
                 except ChildProcessError:
@@ -16612,8 +18016,9 @@ class MTProxyModule(ModuleBase):
                 except BlockingIOError:
                     if time.time() - idle_start > 2.0:
                         try:
-                            wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                            wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                             if wpid == pid:
+                                wait_status = observed_status
                                 self._buf += self._drain_master(master)
                                 break
                         except Exception:
@@ -16639,10 +18044,11 @@ class MTProxyModule(ModuleBase):
             self._master = None
 
         try:
-            _, status = os.waitpid(pid, 0)
-            rc = os.waitstatus_to_exitcode(status)
+            if wait_status is None:
+                _, wait_status = os.waitpid(pid, 0)
+            rc = os.waitstatus_to_exitcode(wait_status)
         except ChildProcessError:
-            rc = 0
+            rc = -1
         except Exception:
             rc = -1
         self._proc_pid = None
@@ -16694,12 +18100,15 @@ class MTProxyModule(ModuleBase):
                 new_lines.append(ln)
             text = '\n'.join(new_lines).strip()
 
-        offer_start = (
-            self._last_action == 'install'
-            and rc == 0
-            and (is_installed())
-            and not (is_running())
-        )
+        verify_install = rc == 0 and self._last_action in ('install', 'reinstall')
+        installed = False
+        if verify_install:
+            try:
+                installed = bool(is_installed())
+            except Exception:
+                log.warning('Could not confirm installation', exc_info=True)
+        unconfirmed = verify_install and not installed
+        offer_start = installed and self._last_action == 'install' and not is_running()
         self._last_action = None
         icon = '\u2705' if rc == 0 else '\u274c'
 
@@ -16712,8 +18121,14 @@ class MTProxyModule(ModuleBase):
                 [InlineKeyboardButton('\u23ed Позже',
                                       callback_data='mtproxy:main')],
             ])
+        elif unconfirmed:
+            header = '⚠️ <b>Установка не подтверждена</b> (exit code: 0)'
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton('⬅️ Назад', callback_data='mtproxy:main')],
+            ])
         elif was_cleanup:
-            header = f'{icon} <b>Остатки удалены</b> (exit code: {rc})'
+            status = 'Остатки удалены' if rc == 0 else 'Не удалось удалить остатки'
+            header = f'{icon} <b>{status}</b> (exit code: {rc})'
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton('\u2b05\ufe0f Назад',
                                       callback_data='mtproxy:main')],
@@ -16790,6 +18205,14 @@ class MTProxyModule(ModuleBase):
                 raise
 
     async def _handle_opt(self, q, ctx, key):
+        if self._running:
+            return await safe_query_answer(q, 'Дождитесь окончания операции', show_alert=True)
+        if not self._uninstall_open:
+            return await safe_query_answer(q, 'Откройте меню удаления заново', show_alert=True)
+        if key == 'go' and not (is_installed() or is_broken()):
+            self._uninstall_open = False
+            self._uninstall_opts = {}
+            return await safe_query_answer(q, 'Модуль уже не установлен', show_alert=True)
         if key in self._uninstall_opts:
             toggle_opt(self._uninstall_opts, key)
             state = 'вкл' if self._uninstall_opts[key] else 'выкл'
@@ -16798,6 +18221,8 @@ class MTProxyModule(ModuleBase):
             return
 
         if key == 'go':
+            self._uninstall_open = False
+            self._running = True
             await safe_query_answer(q)
             targets = existing_targets(UNINSTALL_TARGETS)
             cmd = collect_uninstall_cmd(targets, self._uninstall_opts, UNINSTALL_CMD)
@@ -16852,6 +18277,8 @@ class MTProxyModule(ModuleBase):
             log.warning('send leftovers failed: %s', e)
 
     async def _do_cleanup(self, q, ctx):
+        if self._running:
+            return await safe_query_answer(q, 'Дождитесь окончания операции', show_alert=True)
         if not getattr(self, '_leftovers', None):
             await safe_query_answer(q, 'Нечего удалять', show_alert=True)
             return
@@ -16859,7 +18286,7 @@ class MTProxyModule(ModuleBase):
         total = len(self._leftovers)
         for p in self._leftovers:
             safe = p.replace("'", "'\\''")
-            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}'")
+            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}' || exit $?")
         parts.append(f"echo '' ; echo 'Готово: удалено {total} элементов'")
         cmd = ' ; '.join(parts)
         self._leftovers = []
@@ -16901,15 +18328,14 @@ import subprocess
 
 # --- Установка / удаление ---
 INSTALL_CMD = (
+    'URL=$(PYTHONPATH=/opt/router_bot /opt/bin/python3 -c '
+    '"from core.utils import detect_entware_arch; print(detect_entware_arch())") || exit 1; '
+    'case "$URL" in '
+    'aarch64-k3.10|mipselsf-k3.4|mipssf-k3.4) ;; '
+    '*) echo "NeoFit: не найдена подтверждённая архитектура репозитория" >&2; exit 1;; '
+    'esac; '
     'opkg update && '
     'opkg install curl wget-ssl ca-certificates && '
-    'ARCH=$(grep "^arch=" /opt/etc/entware_release | cut -d= -f2) && '
-    'case "$ARCH" in '
-    'aarch64) URL="aarch64-k3.10";; '
-    'mipsel) URL="mipselsf-k3.4";; '
-    'mips) URL="mipssf-k3.4";; '
-    '*) URL="mipselsf-k3.4";; '
-    'esac && '
     'mkdir -p /opt/etc/opkg && '
     'echo "src/gz neofit https://pegakmop.github.io/release/keenetic/$URL" > /opt/etc/opkg/neofit.conf && '
     'opkg update && '
@@ -16917,8 +18343,13 @@ INSTALL_CMD = (
 )
 
 UNINSTALL_CMD = (
-    'opkg remove '
-    'neofit 2>&1 || true'
+    '_rb_installed=$(opkg list-installed) || exit $?; '
+    'if printf "%s\\n" "$_rb_installed" | grep -q "^neofit[[:space:]]"; then '
+    'opkg remove neofit 2>&1 || exit $?; '
+    '_rb_remaining=$(opkg list-installed) || exit $?; '
+    'if printf "%s\\n" "$_rb_remaining" | grep -q "^neofit[[:space:]]"; then '
+    'echo "neofit: package is still installed" >&2; exit 1; fi; '
+    'else echo "neofit: package already absent"; fi'
 )
 
 # --- Управление сервисом (через init-скрипт) ---
@@ -17229,12 +18660,15 @@ class NeoFitModule(ModuleBase):
         self._last_edit = 0.0
         self._last_action = None
         self._uninstall_opts = {}
+        self._uninstall_open = False
         self._leftovers = []
 
     async def startup(self, app):
         log.info('NeoFit module started')
 
     async def on_leave(self):
+        self._uninstall_open = False
+        self._uninstall_opts = {}
         self._kill()
 
     def _kill(self):
@@ -17349,6 +18783,8 @@ class NeoFitModule(ModuleBase):
 
     async def handle_callback(self, action, q, ctx):
         if action == 'main':
+            self._uninstall_open = False
+            self._uninstall_opts = {}
             await safe_query_answer(q)
             text, kb = self._build_card()
             try:
@@ -17377,6 +18813,12 @@ class NeoFitModule(ModuleBase):
             return await self._do_cleanup(q, ctx)
 
         if action == 'ask:uninstall':
+            if self._running:
+                return await safe_query_answer(q, 'Дождитесь окончания операции', show_alert=True)
+            if not is_installed():
+                return await safe_query_answer(q, 'Модуль не установлен', show_alert=True)
+            self._uninstall_opts = {}
+            self._uninstall_open = True
             await safe_query_answer(q)
             return await self._show_uninstall_menu(q, ctx)
 
@@ -17408,6 +18850,9 @@ class NeoFitModule(ModuleBase):
 
         if action.startswith('go:'):
             key = action[3:]
+            if key == 'uninstall':
+                await safe_query_answer(q, 'Откройте меню удаления заново', show_alert=True)
+                return
             await safe_query_answer(q)
             a = ACTIONS.get(key)
             if not a:
@@ -17475,6 +18920,7 @@ class NeoFitModule(ModuleBase):
         except Exception as e:
             log.warning('nonblock failed: %s', e)
 
+        wait_status = None
         idle_start = time.time()
         start_time = time.time()
         timeout_total = 180
@@ -17489,8 +18935,9 @@ class NeoFitModule(ModuleBase):
                     self._buf += b'\n[!] Timeout: process killed\n'
                     break
                 try:
-                    wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                    wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                     if wpid == pid:
+                        wait_status = observed_status
                         self._buf += self._drain_master(master)
                         break
                 except ChildProcessError:
@@ -17505,8 +18952,9 @@ class NeoFitModule(ModuleBase):
                 except BlockingIOError:
                     if time.time() - idle_start > 2.0:
                         try:
-                            wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                            wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                             if wpid == pid:
+                                wait_status = observed_status
                                 self._buf += self._drain_master(master)
                                 break
                         except Exception:
@@ -17532,10 +18980,11 @@ class NeoFitModule(ModuleBase):
             self._master = None
 
         try:
-            _, status = os.waitpid(pid, 0)
-            rc = os.waitstatus_to_exitcode(status)
+            if wait_status is None:
+                _, wait_status = os.waitpid(pid, 0)
+            rc = os.waitstatus_to_exitcode(wait_status)
         except ChildProcessError:
-            rc = 0
+            rc = -1
         except Exception:
             rc = -1
         self._proc_pid = None
@@ -17589,12 +19038,15 @@ class NeoFitModule(ModuleBase):
                 new_lines.append(ln)
             text = '\n'.join(new_lines).strip()
 
-        offer_start = (
-            self._last_action == 'install'
-            and rc == 0
-            and (is_installed())
-            and not (is_running())
-        )
+        verify_install = rc == 0 and self._last_action == 'install'
+        installed = False
+        if verify_install:
+            try:
+                installed = bool(is_installed())
+            except Exception:
+                log.warning('Could not confirm installation', exc_info=True)
+        unconfirmed = verify_install and not installed
+        offer_start = installed and not is_running()
         self._last_action = None
         icon = '\u2705' if rc == 0 else '\u274c'
 
@@ -17607,8 +19059,14 @@ class NeoFitModule(ModuleBase):
                 [InlineKeyboardButton('\u23ed Позже',
                                       callback_data='neofit:main')],
             ])
+        elif unconfirmed:
+            header = '⚠️ <b>Установка не подтверждена</b> (exit code: 0)'
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton('⬅️ Назад', callback_data='neofit:main')],
+            ])
         elif was_cleanup:
-            header = f'{icon} <b>Остатки удалены</b> (exit code: {rc})'
+            status = 'Остатки удалены' if rc == 0 else 'Не удалось удалить остатки'
+            header = f'{icon} <b>{status}</b> (exit code: {rc})'
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton('\u2b05\ufe0f Назад',
                                       callback_data='neofit:main')],
@@ -17683,6 +19141,14 @@ class NeoFitModule(ModuleBase):
                 raise
 
     async def _handle_opt(self, q, ctx, key):
+        if self._running:
+            return await safe_query_answer(q, 'Дождитесь окончания операции', show_alert=True)
+        if not self._uninstall_open:
+            return await safe_query_answer(q, 'Откройте меню удаления заново', show_alert=True)
+        if key == 'go' and not is_installed():
+            self._uninstall_open = False
+            self._uninstall_opts = {}
+            return await safe_query_answer(q, 'Модуль уже не установлен', show_alert=True)
         if key in self._uninstall_opts:
             toggle_opt(self._uninstall_opts, key)
             state = 'вкл' if self._uninstall_opts[key] else 'выкл'
@@ -17691,6 +19157,8 @@ class NeoFitModule(ModuleBase):
             return
 
         if key == 'go':
+            self._uninstall_open = False
+            self._running = True
             await safe_query_answer(q)
             targets = existing_targets(UNINSTALL_TARGETS)
             cmd = collect_uninstall_cmd(targets, self._uninstall_opts, UNINSTALL_CMD)
@@ -17741,6 +19209,8 @@ class NeoFitModule(ModuleBase):
             log.warning('send leftovers failed: %s', e)
 
     async def _do_cleanup(self, q, ctx):
+        if self._running:
+            return await safe_query_answer(q, 'Дождитесь окончания операции', show_alert=True)
         if not getattr(self, '_leftovers', None):
             await safe_query_answer(q, 'Нечего удалять', show_alert=True)
             return
@@ -17748,7 +19218,7 @@ class NeoFitModule(ModuleBase):
         total = len(self._leftovers)
         for p in self._leftovers:
             safe = p.replace("'", "'\\''")
-            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}'")
+            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}' || exit $?")
         parts.append(f"echo '' ; echo 'Готово: удалено {total} элементов'")
         cmd = ' ; '.join(parts)
         self._leftovers = []
@@ -17795,22 +19265,32 @@ import subprocess
 import socket
 import time
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+from telegram.error import BadRequest, NetworkError, RetryAfter
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, CallbackQueryHandler,
     MessageHandler, filters, ContextTypes,
 )
-from core.utils import show_card
+from core.utils import show_card, send_command_card
 
 
 
 TOKEN = os.environ.get('TG_BOT_TOKEN', '')
 CHAT_ID = os.environ.get('TG_CHAT_ID', '')
-POLL_INTERVAL = int(os.environ.get('POLL_INTERVAL', '5'))
-MISS_THRESHOLD = int(os.environ.get('MISS_THRESHOLD', '3'))
-HEARTBEAT_INTERVAL = int(os.environ.get('HEARTBEAT_INTERVAL', '3600'))
+
+
+def _positive_netwatch_setting(key: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(key, str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+POLL_INTERVAL = _positive_netwatch_setting('POLL_INTERVAL', 5)
+MISS_THRESHOLD = _positive_netwatch_setting('MISS_THRESHOLD', 3)
 VENDOR_LOOKUP = os.environ.get('VENDOR_LOOKUP', 'on').lower() in ('1', 'on', 'yes', 'true')
 NDMC_PATH = os.environ.get('NDMC_PATH', '/bin/ndmc')
 BLOCKED_FILE = '/opt/router_bot/data/net_watch/blocked.json'
@@ -17825,7 +19305,7 @@ log = logging.getLogger(__name__)
 
 
 # ---------- ndmc ----------
-async def run_ndmc(cmd: str, timeout: float = 5) -> str:
+async def run_ndmc(cmd: str, timeout: float = 5, *, require_success: bool = False) -> str:
     # Avoid inheriting incompatible Entware/shared library paths into ndmc.
     ndmc_env = os.environ.copy()
     ndmc_env.pop('LD_LIBRARY_PATH', None)
@@ -17841,6 +19321,9 @@ async def run_ndmc(cmd: str, timeout: float = 5) -> str:
         proc.kill()
         await proc.communicate()  # reap child; prevent zombie processes
         log.warning('ndmc timeout: %s', cmd)
+        return ''
+    if require_success and proc.returncode != 0:
+        log.warning('ndmc failed: %s (%s)', cmd, proc.returncode)
         return ''
     return out.decode(errors='replace')
 
@@ -17967,8 +19450,40 @@ def _pick_client_display_name(info: dict, known_name: str = '') -> str:
     return info.get('mac', '')
 
 
+class _ConfirmedHotspot(dict):
+    """Complete hotspot observation, including a confirmed empty active set."""
+
+
+def _complete_hotspot_snapshot(output: str, clients: dict) -> bool:
+    # Blank or partial output can still expose usable positive sightings.
+    # It cannot establish that a device missing from the list disconnected.
+    leading, *rows = re.split(r'(?m)^host:[ \t]*\r?$', output)
+    if leading.strip() or not rows or '\ufffd' in output:
+        return False
+    seen, active = set(), set()
+    for row in rows:
+        if any(line.strip() and not line.startswith((' ', '\t')) for line in row.splitlines()):
+            return False
+        fields = {}
+        for key, value in re.findall(r'(?m)^[ \t]+(mac|active|link):[ \t]*([^\r\n]*)', row):
+            fields.setdefault(key, []).append(value.strip())
+        names = fields.get('mac', [])
+        status = fields.get('active')
+        link = fields.get('link')
+        if (len(names) != 1 or not _looks_like_mac_token(names[0]) or names[0].lower() in seen
+                or status not in (['yes'], ['no']) or link not in (None, ['up'], ['down'])
+                or (status == ['no'] and link is None)):
+            return False
+        mac = names[0].lower()
+        seen.add(mac)
+        if status == ['yes'] or link == ['up']:
+            active.add(mac)
+    # Guard against a complete-looking reply whose parse lost a positive.
+    return active == {mac.lower() for mac in clients}
+
+
 async def get_active_clients() -> dict:
-    output = await run_ndmc('show ip hotspot')
+    output = await run_ndmc('show ip hotspot', require_success=True)
     if not output:
         return {}
 
@@ -18118,6 +19633,8 @@ async def get_active_clients() -> dict:
     for mac, c in clients.items():
         c['name'] = _pick_client_display_name(c, known_names.get(mac, ''))
 
+    if _complete_hotspot_snapshot(output, clients):
+        return _ConfirmedHotspot(clients)
     return clients
 
 async def _hotspot_access(mac: str) -> str:
@@ -18359,18 +19876,14 @@ def device_keyboard(mac: str, blocked: bool):
 
 
 async def send(bot, text: str, markup=None):
+    msg = await bot.send_message(
+        chat_id=CHAT_ID, text=text, parse_mode='HTML', reply_markup=markup,
+    )
     try:
-        msg = await bot.send_message(
-            chat_id=CHAT_ID, text=text,
-            parse_mode='HTML', reply_markup=markup,
-        )
-        try:
-            from core.utils import notify_register
-            notify_register(CHAT_ID, msg.message_id)
-        except Exception as e:
-            log.debug('notify_register failed: %s', e)
+        from core.utils import notify_register
+        notify_register(CHAT_ID, msg.message_id)
     except Exception as e:
-        log.error('Telegram send error: %s', e)
+        log.debug('notify_register failed: %s', e)
 
 
 
@@ -18379,9 +19892,7 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kb = _prefix_kb(kb)
     rows = list(kb.inline_keyboard)
     rows.append([InlineKeyboardButton('⬅️ К модулям', callback_data='router:main')])
-    await update.message.reply_text(
-        text, parse_mode='HTML', reply_markup=InlineKeyboardMarkup(rows),
-    )
+    await send_command_card(ctx, update.effective_chat.id, text, reply_markup=InlineKeyboardMarkup(rows))
 
 def _fmt_duration(seconds: float) -> str:
     seconds = int(seconds)
@@ -18412,10 +19923,10 @@ def build_stats_text() -> str:
     )
 
 async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(build_stats_text(), parse_mode='HTML')
+    await send_command_card(ctx, update.effective_chat.id, build_stats_text())
 
 
-async def build_status_message():
+async def build_status_message(page=0):
     """Возвращает (text, InlineKeyboardMarkup)."""
     clients = await get_active_clients()
     blocked = load_json(BLOCKED_FILE, [])
@@ -18427,11 +19938,15 @@ async def build_status_message():
         text = f'📡 Сейчас нет активных клиентов.\n\n<i>Обновлено в {ts}</i>'
     else:
         lines = [f'📡 <b>Активные клиенты ({len(clients)}):</b>']
-        for mac, info in clients.items():
+        page_size = 15
+        last_page = (len(clients) - 1) // page_size
+        page = max(0, min(page, last_page))
+        start = page * page_size
+        for mac, info in list(clients.items())[start:start + page_size]:
             is_blocked = mac in blocked
-            name = html.escape(_client_visible_name(info))
-            ip = html.escape(_client_visible_ip(info))
-            mac_esc = html.escape(mac)
+            name = html.escape(_client_visible_name(info)[:80])
+            ip = html.escape(_client_visible_ip(info)[:45])
+            mac_esc = html.escape(mac[:32])
             icon = device_icon(
                 info['name'],
                 info.get('ssdp_manufacturer', ''),
@@ -18456,6 +19971,14 @@ async def build_status_message():
             name_btn = InlineKeyboardButton(f'{icon} {btn_name}', callback_data=f'dev:{mac}')
             kb_rows.append([name_btn, lock_btn])
 
+        if last_page:
+            nav = []
+            if page:
+                nav.append(InlineKeyboardButton('◀️', callback_data=f'page:{page-1}'))
+            if page < last_page:
+                nav.append(InlineKeyboardButton('▶️', callback_data=f'page:{page+1}'))
+            kb_rows.append(nav)
+            lines.append(f'<i>Страница {page+1}/{last_page+1}</i>')
         lines.append('')
         lines.append(f'<i>Обновлено в {ts}</i>')
         text = '\n'.join(lines)
@@ -18502,8 +20025,11 @@ async def build_device_card(info: dict, blocked: list):
     lines.append('')
 
     # --- Подключение ---
+    is_online = info.get('online', True)
     is_wifi = bool(info.get('ssid'))
-    if is_wifi:
+    if not is_online:
+        lines.append('⚪ Не в сети')
+    elif is_wifi:
         lines.append(f"📶 WiFi · {html.escape(info['ssid'])}")
         if info.get('txrate'):
             mode = info.get('mode', '')
@@ -18541,7 +20067,9 @@ async def build_device_card(info: dict, blocked: list):
     lines.append(f'MAC: <code>{html.escape(mac)}</code>')
 
     # --- Статус ---
-    if is_blocked:
+    if not is_online:
+        status = '⚪ Не в сети' + (' · 🚫 Заблокирован' if is_blocked else '')
+    elif is_blocked:
         status = '🚫 Заблокирован'
     else:
         status = '🟢 Онлайн'
@@ -18590,45 +20118,6 @@ async def safe_edit(q, text, markup=None):
             return
         raise
 
-
-
-async def delete_later(ctx: ContextTypes.DEFAULT_TYPE):
-    data = ctx.job.data
-    log.debug("delete_later: удаляю message_id=%s", data.get('message_id'))
-    try:
-        await ctx.bot.delete_message(
-            chat_id=data['chat_id'], message_id=data['message_id'],
-        )
-        log.debug("delete_later: OK, удалено")
-    except Exception as e:
-        log.warning('delete_later FAIL: %s', e)
-
-
-
-
-# ---------- Heartbeat ----------
-async def heartbeat(ctx: ContextTypes.DEFAULT_TYPE):
-    clients = await get_active_clients()
-    text = (
-        f'💓 <b>Heartbeat</b>\n'
-        f'Клиентов онлайн: <b>{len(clients)}</b>\n'
-        f'Время: {datetime.now():%Y-%m-%d %H:%M}'
-    )
-    try:
-        msg = await ctx.bot.send_message(
-            chat_id=CHAT_ID, text=text, parse_mode='HTML',
-        )
-        log.info("heartbeat: отправлено message_id=%s", msg.message_id)
-        jq = getattr(ctx, 'job_queue', None) or ctx.application.job_queue
-        log.debug("heartbeat: job_queue=%s", jq)
-        j = jq.run_once(
-            delete_later, when=timedelta(seconds=10),
-            data={'chat_id': msg.chat_id, 'message_id': msg.message_id},
-        )
-        log.debug("heartbeat: run_once scheduled: %s", j)
-    except Exception as e:
-        log.exception('heartbeat send/schedule error: %s', e)
-    log.info('Heartbeat sent, clients=%d', len(clients))
 
 
 # ---------- Мониторинг ----------
@@ -18700,11 +20189,39 @@ async def poll_loop(app):
     pending_connect = load_json(pending_path, {})
     if not isinstance(pending_connect, dict):
         pending_connect = {}
+    disconnect_path = '/opt/router_bot/data/net_watch/pending_disconnect.json'
+    pending_disconnect = load_json(disconnect_path, {})
+    if not isinstance(pending_disconnect, dict):
+        pending_disconnect = {}
+    initial_online = set(state.known)
+    disconnect_retry_at = 0.0
+    disconnect_dirty = False
+
+    def save_disconnect():
+        nonlocal disconnect_dirty
+        disconnect_dirty = True
+        save_json(disconnect_path, pending_disconnect)
+        disconnect_dirty = False
 
     while True:
         try:
+            if disconnect_dirty:
+                try:
+                    save_disconnect()
+                except OSError as e:
+                    # Repair the journal even when ndmc is unavailable.
+                    # In-memory removals must not retry a delivered message.
+                    log.warning('Pending disconnect journal still unwritable: %s', e)
             current = await get_active_clients()
             blocked = load_json(BLOCKED_FILE, [])
+            # A positive sighting invalidates an older offline notice, even
+            # when the snapshot cannot establish absence for other clients.
+            returned = (current.keys() | initial_online) & pending_disconnect.keys()
+            if returned:
+                for mac in returned:
+                    pending_disconnect.pop(mac)
+                save_disconnect()
+            initial_online.clear()
 
             # --- 1. Обновляем имена у уже известных устройств ---
             for mac, info in current.items():
@@ -18804,8 +20321,9 @@ async def poll_loop(app):
                          mac, msg.message_id)
 
             # --- 3. Отключения (с debounce) ---
-            if not current:
-                log.warning('hotspot returned empty — skip disconnect check')
+            if not isinstance(current, _ConfirmedHotspot):
+                state._miss.clear()  # a failed observation breaks the debounce sequence
+                log.debug('hotspot has no confirmed snapshot — skip disconnect check')
             else:
                 static_arp = _static_arp_macs()
                 for mac in list(state.known.keys()):
@@ -18823,11 +20341,36 @@ async def poll_loop(app):
                         continue
                     info = state.known[mac]
                     state.notice_msgs.pop(mac, None)
+                    pending_disconnect[mac] = _disconnect_text(info)
+                    save_disconnect()
                     append_event(mac, 'disconnect')
-                    await send(app.bot, _disconnect_text(info))
                     state.events += 1
                     del state.known[mac]
                     state._miss.pop(mac, None)
+
+                # Retry only on a complete observation, not after a broken
+                # ndmc read. A RetryAfter delays the rest of this outbox too.
+                if time.monotonic() >= disconnect_retry_at:
+                    for mac, text in list(pending_disconnect.items()):
+                        if mac.lower() not in static_arp and isinstance(text, str) and text:
+                            try:
+                                await send(app.bot, text)
+                            except RetryAfter as e:
+                                delay = e.retry_after
+                                if hasattr(delay, 'total_seconds'):
+                                    delay = delay.total_seconds()
+                                disconnect_retry_at = time.monotonic() + max(POLL_INTERVAL, delay)
+                                log.warning('Disconnect notice rate limited for %s: %s', mac, e)
+                                break
+                            except BadRequest as e:
+                                log.error('Disconnect notice rejected for %s: %s', mac, e)
+                            except NetworkError as e:
+                                log.warning('Disconnect notice pending for %s: %s', mac, e)
+                                break
+                            except Exception as e:
+                                log.error('Disconnect notice failed for %s: %s', mac, e)
+                        pending_disconnect.pop(mac, None)
+                        save_disconnect()
 
             stats = load_json('/opt/router_bot/data/net_watch/stats.json',
                               {'total_events': 0, 'started': datetime.now().isoformat()})
@@ -18936,11 +20479,20 @@ class NetWatchModule(ModuleBase):
 
     async def handle_callback(self, action: str, query, ctx):
         await safe_query_answer(query)
+        if not action.startswith('rename:'):
+            # Cancel is also a device-card callback. Do not retain the old form.
+            await self.on_leave()
 
         if action == 'main':
             return await self._show_module_card(query, ctx)
         if action in ('clients', 'refresh'):
             return await self._show_clients(query, ctx)
+        if action.startswith('page:'):
+            try:
+                page = int(action[5:])
+            except ValueError:
+                return
+            return await self._show_clients(query, ctx, page)
         if action == 'stats':
             return await self._show_stats(query, ctx)
         if action == 'sync_known':
@@ -18978,9 +20530,9 @@ class NetWatchModule(ModuleBase):
         ])
         await safe_edit(q, text, kb)
 
-    async def _show_clients(self, q, ctx):
+    async def _show_clients(self, q, ctx, page=0):
         """Уровень 2. Назад → карточка модуля."""
-        text, kb = await build_status_message()
+        text, kb = await build_status_message(page)
         kb = _prefix_kb(kb)
         rows = list(kb.inline_keyboard)
         rows.append([
@@ -19013,6 +20565,7 @@ class NetWatchModule(ModuleBase):
                 'mac': mac,
                 'name': names.get(mac, mac),
                 'ip': 'не в сети',
+                'online': False,
                 'hostname': '',
                 'ssdp_manufacturer': '',
                 'ssdp_model': '',
@@ -19163,7 +20716,7 @@ class NetWatchModule(ModuleBase):
         else:
             names = load_json(KNOWN_NAMES_FILE, {})
             info = {
-                'mac': mac, 'name': names.get(mac, mac),
+                'mac': mac, 'name': names.get(mac, mac), 'online': False,
                 'ip': '\u043d\u0435 \u0432 \u0441\u0435\u0442\u0438', 'hostname': '',
                 'ssdp_manufacturer': '', 'ssdp_model': '',
                 'ssid': '', 'port': 0, 'speed': 0, 'duplex': False,
@@ -19434,7 +20987,7 @@ def _is_script(text: str) -> bool:
     return '\n' in text.strip()
 
 import re as _re
-from core.utils import show_card, set_last_msg, get_last_msg
+from core.utils import show_card, protect_chat_card
 
 def _filter_ssh_noise(err: str) -> str:
     if not err:
@@ -19472,6 +21025,7 @@ class SSHControlModule(ModuleBase):
         self.interactive_question_sent = False
         self.interactive_out_buffer = []
         self.current_script_proc = None
+        self._flow_epoch = 0
 
     async def startup(self, app):
         log.info('SSH Control: registering MessageHandler (group=50)')
@@ -19496,7 +21050,23 @@ class SSHControlModule(ModuleBase):
         ])
         await show_card(update, ctx, text, kb=kb)
 
+    async def _show_ssh_text_card(self, update, ctx, text, kb=None, *, new=False):
+        chat_id = update.effective_chat.id
+        old = None if new else getattr(self, '_ssh_msg_id', None)
+        if old and protect_chat_card(chat_id, old):
+            try:
+                msg = await ctx.bot.edit_message_text(chat_id=chat_id, message_id=old, text=text,
+                                                      parse_mode='HTML', reply_markup=kb)
+                return getattr(msg, 'message_id', old)
+            except Exception as e:
+                if 'not modified' in str(e).lower():
+                    return old
+        msg = await ctx.bot.send_message(chat_id=chat_id, text=text, parse_mode='HTML', reply_markup=kb)
+        self._ssh_msg_id = msg.message_id
+        return msg.message_id
+
     async def on_leave(self):
+        self._flow_epoch += 1
         if self.interactive:
             try:
                 self.interactive.kill()
@@ -19536,6 +21106,8 @@ class SSHControlModule(ModuleBase):
         if action == 'fp_reject':
             return await self._fp_reject(q, ctx)
         if action.startswith('host:'):
+            # Includes the exit/back button on already sent terminal cards.
+            await self.on_leave()
             return await self._show_host(action[5:], q, ctx)
         if action.startswith('exec:'):
             return await self._start_exec(action[5:], q, ctx)
@@ -19674,6 +21246,7 @@ class SSHControlModule(ModuleBase):
         h = get_host(hid)
         if not h:
             return await self._show_hosts(q, ctx)
+        await self.on_leave()
         self.active_hid = hid
         self.state = f'exec:{hid}'
         text = (
@@ -19705,6 +21278,9 @@ class SSHControlModule(ModuleBase):
         if not text:
             return
         if self.state == 'idle':
+            return
+        # The terminal can stay open, but input belongs to the active form.
+        if ctx.application.bot_data.get('_active_module') not in (None, self.name):
             return
 
         # Если есть живая интерактивная сессия — пишем в неё
@@ -19739,7 +21315,7 @@ class SSHControlModule(ModuleBase):
             [InlineKeyboardButton('✅ Порт 22 (по умолчанию)', callback_data='ssh_control:port_default')],
             [InlineKeyboardButton('❌ Отмена', callback_data='ssh_control:cancel')],
         ])
-        await show_card(update, ctx,
+        await self._show_ssh_text_card(update, ctx,
             f"<b>Шаг 2/4.</b> Отправьте порт SSH или нажмите кнопку ниже:",
             kb)
 
@@ -19749,18 +21325,18 @@ class SSHControlModule(ModuleBase):
             if not (1 <= port <= 65535):
                 raise ValueError
         except ValueError:
-            await show_card(update, ctx, '❌ Порт должен быть числом 1–65535. Попробуйте снова.')
+            await self._show_ssh_text_card(update, ctx, '❌ Порт должен быть числом 1–65535. Попробуйте снова.')
             return
         self.temp['port'] = port
         self.state = 'wizard:user'
-        await show_card(update, ctx,
+        await self._show_ssh_text_card(update, ctx,
             f"<b>Шаг 3/4.</b> Отправьте имя пользователя:",
         )
 
     async def _wizard_user(self, update, ctx, text):
         self.temp['user'] = text
         self.state = 'wizard:pass'
-        await show_card(update, ctx,
+        await self._show_ssh_text_card(update, ctx,
             f"<b>Шаг 4/4.</b> Отправьте пароль.\n\n"
             f"⚠️ Я сразу удалю его из чата.",
         )
@@ -19777,7 +21353,7 @@ class SSHControlModule(ModuleBase):
         port = self.temp.get('port', 22)
         log.info('wizard:pass probing %s:%s', ip, port)
 
-        status_msg_id = await show_card(update, ctx,
+        status_msg_id = await self._show_ssh_text_card(update, ctx,
             f'🔐 Проверяю SSH-хост...\n\n'
             f'<code>{_esc(ip)}:{port}</code>\n'
             f'<i>Может занять до 20 секунд.</i>',
@@ -19904,11 +21480,12 @@ class SSHControlModule(ModuleBase):
         await self._try_delete_msg(ctx, data['chat_id'], data['msg_id'])
 
     async def _exec_command(self, update, ctx, hid, command):
+        epoch = self._flow_epoch
         h = get_host(hid)
         if not h:
             self.state = 'idle'
             self.active_hid = None
-            await show_card(update, ctx, '❌ Хост не найден.')
+            await self._show_ssh_text_card(update, ctx, '❌ Хост не найден.')
             return
 
         if self.interactive:
@@ -19931,12 +21508,14 @@ class SSHControlModule(ModuleBase):
         self.interactive_question_sent = False
         self.interactive_out_buffer = []
 
-        msg_id = await show_card(update, ctx,
+        msg_id = await self._show_ssh_text_card(update, ctx,
             f"⏳ Выполняю: <code>{_esc(code[:200])}</code>",
             InlineKeyboardMarkup([
                 [InlineKeyboardButton('🛑 Отменить', callback_data='ssh_control:abort')],
             ]),
         )
+        if epoch != self._flow_epoch:
+            return
         self.interactive_msg_id = msg_id
 
         sess = InteractiveSSH(
@@ -19945,12 +21524,18 @@ class SSHControlModule(ModuleBase):
         )
 
         async def on_data(chunk: bytes):
-            await self._on_interactive_data(ctx, chunk)
+            if epoch == self._flow_epoch:
+                await self._on_interactive_data(ctx, chunk)
 
         try:
             await sess.start(on_data)
+            if epoch != self._flow_epoch:
+                sess.kill()
+                return
             self.interactive = sess
         except Exception as e:
+            if epoch != self._flow_epoch:
+                return
             try:
                 await ctx.bot.edit_message_text(
                     chat_id=update.effective_chat.id,
@@ -19966,18 +21551,25 @@ class SSHControlModule(ModuleBase):
         asyncio.create_task(self._wait_interactive(ctx, update.effective_chat.id, sess, hid))
 
     async def _run_script_block(self, update, ctx, hid, h, script, raw):
+        epoch = self._flow_epoch
         self.state = f'exec:{hid}'
         self.active_hid = hid
 
-        status_msg_id = await show_card(update, ctx,
+        status_msg_id = await self._show_ssh_text_card(update, ctx,
             f'⏳ Выполняю блок ({len(script.splitlines())} строк)...',
             InlineKeyboardMarkup([
                 [InlineKeyboardButton('🛑 Отменить', callback_data='ssh_control:abort_script')],
             ]),
         )
 
+        if epoch != self._flow_epoch:
+            return
+
         def _save_proc(p):
-            self.current_script_proc = p
+            if epoch == self._flow_epoch:
+                self.current_script_proc = p
+            else:
+                p.kill()
 
         try:
             out, err, rc = await run_script(
@@ -19986,6 +21578,9 @@ class SSHControlModule(ModuleBase):
                 on_proc=_save_proc,
             )
         except Exception as e:
+            if epoch != self._flow_epoch:
+                return
+            self.current_script_proc = None
             kb = InlineKeyboardMarkup([
                         [InlineKeyboardButton('⬅️ Назад', callback_data=f'ssh_control:host:{hid}'),
                  InlineKeyboardButton('🏠 Модули', callback_data='router:main')],
@@ -20000,6 +21595,9 @@ class SSHControlModule(ModuleBase):
                 pass
             return
 
+        if epoch != self._flow_epoch:
+            return
+        self.current_script_proc = None
         out_clean = _filter_ssh_noise(out or '')
         err_clean = _filter_ssh_noise(err)
         body = out_clean
@@ -20138,6 +21736,9 @@ class SSHControlModule(ModuleBase):
 
     async def _wait_interactive(self, ctx, chat_id, sess, hid):
         rc = await sess.wait(timeout=600)
+        if self.interactive is not sess:
+            return  # A closed or superseded session cannot re-arm input.
+        epoch = self._flow_epoch
         self.interactive = None
         self.interactive_question_sent = False
 
@@ -20168,6 +21769,8 @@ class SSHControlModule(ModuleBase):
                     parse_mode='HTML',
                     reply_markup=kb,
                 )
+                if epoch != self._flow_epoch:
+                    return
                 self.interactive_msg_id = None
                 self.interactive_out_buffer = []
                 self.state = f'exec:{hid}'
@@ -20188,42 +21791,41 @@ class SSHControlModule(ModuleBase):
                 chat_id=chat_id, text=text_out,
                 parse_mode='HTML', reply_markup=kb,
             )
-            set_last_msg(chat_id, msg.message_id)
+            self._ssh_msg_id = msg.message_id
         except Exception as e:
             log.warning('wait_interactive send failed: %s', e)
 
+        if epoch != self._flow_epoch:
+            return
         self.interactive_out_buffer = []
         self.state = f'exec:{hid}'
         self.active_hid = hid
 
     async def _send_block(self, update, text):
-        """Send a readable SSH result; do not pass chat_id as a PTB context."""
+        """Keep SSH output independent from the disposable menu pointer."""
         try:
-            if not update.effective_chat:
-                return
-            chat_id = update.effective_chat.id
-            bot = update.get_bot()
-            payload = f"<pre>{_esc(text)}</pre>"
-            last_id = get_last_msg(chat_id)
-            from core.utils import ui_edit_or_send
-            msg_id = await ui_edit_or_send(bot, chat_id, last_id, payload,
-                                            parse_mode='HTML')
-            set_last_msg(chat_id, msg_id)
+            if update.effective_chat:
+                msg = await update.get_bot().send_message(chat_id=update.effective_chat.id,
+                                                           text=f"<pre>{_esc(text)}</pre>",
+                                                           parse_mode='HTML')
+                self._ssh_msg_id = msg.message_id
         except Exception as exc:
             log.warning('SSH result card failed: %s', exc)
 
     async def _edit(self, q, text, kb):
         try:
-            await safe_query_edit_text(q, text, parse_mode='HTML', reply_markup=kb)
-            set_last_msg(self.chat_id, q.message.message_id)
+            if protect_chat_card(self.chat_id, q.message.message_id):
+                msg = await safe_query_edit_text(q, text, parse_mode='HTML', reply_markup=kb)
+                self._ssh_msg_id = getattr(msg, 'message_id', q.message.message_id)
+                return
         except Exception as e:
             if 'not modified' in str(e).lower():
                 return
-            bot = q.get_bot() if hasattr(q, 'get_bot') else q.message.get_bot()
-            msg = await bot.send_message(
-                chat_id=self.chat_id, text=text, parse_mode='HTML', reply_markup=kb
-            )
-            set_last_msg(self.chat_id, msg.message_id)
+        bot = q.get_bot() if hasattr(q, 'get_bot') else q.message.get_bot()
+        msg = await bot.send_message(
+            chat_id=self.chat_id, text=text, parse_mode='HTML', reply_markup=kb
+        )
+        self._ssh_msg_id = msg.message_id
 RB_MODULES_SSH_CONTROL_MODULE_PY_EOF
 mkdir -p '/opt/router_bot/modules/ssh_control'
 echo "  → /opt/router_bot/modules/ssh_control/ssh_client.py"
@@ -21444,7 +23046,7 @@ class SystemModule(ModuleBase):
         self.chat_id = str(chat_id)
         self._app = None
         self._update_task = None
-        self._fw_state = None      # None | 'login' | 'password'
+        self._fw_state = None      # confirm | login | password | save
         self._fw_login = None
         self._fw_password = None
         self._fw_msg_id = None
@@ -21462,9 +23064,10 @@ class SystemModule(ModuleBase):
     async def _handle_text(self, update, ctx):
         if str(update.effective_chat.id) != self.chat_id:
             return
-        if getattr(self, '_fw_state', None) != 'password':
+        if (self._fw_state != 'password' or
+                ctx.application.bot_data.get('_active_module') != self.name):
             return
-        log.info('system: caught potential password')
+        log.info('system: password response for an active form')
         pwd = (update.message.text or '').strip()
         # удаляем сообщение с паролем
         try:
@@ -21479,12 +23082,13 @@ class SystemModule(ModuleBase):
                 )
             except Exception:
                 pass
-            self._fw_state = None
+            self._clear_fw_form()
             return
         self._fw_password = pwd
         self._fw_state = 'save'
+        self._fw_msg_id = None
         try:
-            await ctx.bot.send_message(
+            sent = await ctx.bot.send_message(
                 chat_id=self.chat_id,
                 text=(
                     f'\U0001f510 Пароль получен.\n\n'
@@ -21499,15 +23103,27 @@ class SystemModule(ModuleBase):
                         InlineKeyboardButton('✅ Сохранить', callback_data='system:fw_save:yes'),
                         InlineKeyboardButton('❌ Не сохранять', callback_data='system:fw_save:no'),
                     ],
+                    [InlineKeyboardButton('Отмена', callback_data='system:refresh')],
                 ]),
             )
+            self._fw_msg_id = sent.message_id
         except Exception as e:
+            self._clear_fw_form()
             log.exception('send save dialog failed: %s', e)
 
-    async def on_leave(self):
-        # Навигация не должна останавливать фоновую проверку обновлений.
+    def _clear_fw_form(self):
         self._fw_state = None
+        self._fw_login = None
         self._fw_password = None
+        self._fw_msg_id = None
+
+    def _is_fw_card(self, q, stage):
+        return (self._fw_state == stage and self._fw_msg_id is not None
+                and getattr(getattr(q, 'message', None), 'message_id', None) == self._fw_msg_id)
+
+    async def on_leave(self):
+        # Navigation cancels input but not the background check.
+        self._clear_fw_form()
 
     async def _update_watch_loop(self):
         # Первый опрос — через 2 минуты после старта (дать сети подняться)
@@ -21607,6 +23223,7 @@ class SystemModule(ModuleBase):
             return False
 
     async def send_card_message(self, update, ctx):
+        self._clear_fw_form()
         upd = await asyncio.to_thread(get_update_info)
         text = await asyncio.to_thread(build_system_card, upd=upd)
         await show_card(update, ctx, 
@@ -21617,6 +23234,9 @@ class SystemModule(ModuleBase):
     async def handle_callback(self, action, q, ctx):
         # --- Обновление KeenOS: диалог логина/пароля (всегда первым) ---
         if action == 'update_go':
+            if not self._is_fw_card(q, 'confirm'):
+                return await safe_query_answer(q, 'Подтверждение устарело', show_alert=True)
+            self._clear_fw_form()
             log.info('update_go: triggered')
             _cfg_login = cfg('NDMC_LOGIN', '')
             _cfg_password = cfg('NDMC_PASSWORD', '')
@@ -21624,24 +23244,7 @@ class SystemModule(ModuleBase):
                      _cfg_login or '(none)', bool(_cfg_password))
 
             if _cfg_password:
-                await safe_query_answer(q, 'Запускаю обновление...')
-                try:
-                    await safe_query_edit_text(q, 
-                        '\u2b06\ufe0f <b>Обновление запущено</b>\n\n'
-                        'Команда передана ядру KeeneticOS через ndmc.\n'
-                        'Роутер начнёт обновление и перезагрузится '
-                        'в течение 30–180 секунд.\n'
-                        'Не выключайте питание.\n\n'
-                        '<i>Если через 3 минуты роутер не перезагрузился — '
-                        'проверьте вручную: Система → Обновление ПО.</i>\n'
-                        '<i>После перезагрузки напишите /start.</i>',
-                        parse_mode='HTML',
-                    )
-                except Exception as e:
-                    log.warning('update_go edit failed: %s', e)
-                start_firmware_update(login=_cfg_login or 'admin',
-                                      password=_cfg_password)
-                return
+                return await self._fw_start(q, ctx, _cfg_login, _cfg_password)
 
             # Нет кредов — показываем диалог
             self._fw_login = None
@@ -21662,7 +23265,7 @@ class SystemModule(ModuleBase):
                 log.warning('update_go edit (cleanup) failed: %s', e)
 
             try:
-                await ctx.bot.send_message(
+                sent = await ctx.bot.send_message(
                     chat_id=self.chat_id,
                     text=(
                         '\U0001f510 <b>Авторизация в ndmc</b>\n\n'
@@ -21677,16 +23280,21 @@ class SystemModule(ModuleBase):
                         [InlineKeyboardButton('\u274c Отмена', callback_data='system:refresh')],
                     ]),
                 )
+                self._fw_msg_id = sent.message_id
                 log.info('update_go: login dialog sent')
             except Exception as e:
+                self._clear_fw_form()
                 log.exception('update_go send login dialog FAILED: %s', e)
             return
 
         if action.startswith('fw_login:'):
+            if not self._is_fw_card(q, 'login'):
+                return await safe_query_answer(q, 'Форма устарела', show_alert=True)
             try:
                 _login = action[len('fw_login:'):] or 'admin'
                 self._fw_login = _login
                 self._fw_state = 'password'
+                self._fw_msg_id = None
                 log.info('fw_login: selected login=%s, waiting for password', _login)
 
                 try:
@@ -21717,6 +23325,7 @@ class SystemModule(ModuleBase):
                     ]),
                 )
             except Exception as e:
+                self._clear_fw_form()
                 log.exception('fw_login processing failed: %s', e)
                 try:
                     await safe_query_answer(q, 'Ошибка при выборе логина', show_alert=True)
@@ -21743,6 +23352,7 @@ class SystemModule(ModuleBase):
             return
 
         if action in ('main', 'refresh', 'check_upd'):
+            self._clear_fw_form()
             if action == 'check_upd':
                 await safe_query_answer(q, 'Проверяю обновления...')
             else:
@@ -21769,6 +23379,7 @@ class SystemModule(ModuleBase):
             return
 
         if action == 'update_ask':
+            self._clear_fw_form()
             await safe_query_answer(q)
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton('\u2705 Да, установить', callback_data='system:update_go')],
@@ -21785,79 +23396,50 @@ class SystemModule(ModuleBase):
             except Exception as e:
                 if 'not modified' not in str(e).lower():
                     raise
+            self._fw_state = 'confirm'
+            self._fw_msg_id = getattr(getattr(q, 'message', None), 'message_id', None)
             return
 
-        if action == 'fw_save:yes':
-            try:
-                await safe_query_answer(q, 'Сохраняю...')
-            except Exception:
-                pass
-            cfg_path = '/opt/router_bot/config.env'
-            try:
-                from core.utils import save_secret_env_values
-                save_secret_env_values(cfg_path, {
-                    'NDMC_LOGIN': self._fw_login,
-                    'NDMC_PASSWORD': self._fw_password,
-                })
-                log.info('NDMC credentials saved to config.env')
-            except Exception as e:
-                log.warning('save ndmc creds failed: %s', e)
-                await safe_query_edit_text(q, 
-                    '❌ Не удалось безопасно сохранить учётные данные. '
-                    'Обновление не запущено.',
-                    reply_markup=InlineKeyboardMarkup([[
-                        InlineKeyboardButton('⬅️ Вернуться', callback_data='system:refresh')
-                    ]]),
-                )
-                return
-            await self._fw_start(q, ctx, self._fw_login, self._fw_password,
-                                 save_msg='✅ Логин/пароль сохранены в config.env')
-            return
-
-        if action == 'fw_save:no':
-            try:
-                await safe_query_answer(q)
-            except Exception:
-                pass
-            await self._fw_start(q, ctx, self._fw_login, self._fw_password,
-                                 save_msg='ℹ️ Логин/пароль не сохранены')
-            return
+        if action in ('fw_save:yes', 'fw_save:no'):
+            if not self._is_fw_card(q, 'save') or not (self._fw_login and self._fw_password):
+                return await safe_query_answer(q, 'Форма устарела. Начните заново.', show_alert=True)
+            login, password = self._fw_login, self._fw_password
+            self._clear_fw_form()  # Consume confirmation before doing anything irreversible.
+            save = action == 'fw_save:yes'
+            await safe_query_answer(q, 'Сохраняю...' if save else '')
+            if save:
+                try:
+                    from core.utils import save_secret_env_values
+                    save_secret_env_values('/opt/router_bot/config.env', {
+                        'NDMC_LOGIN': login, 'NDMC_PASSWORD': password,
+                    })
+                except Exception:
+                    await safe_query_edit_text(q, '❌ Не удалось сохранить учётные данные. '
+                                               'Обновление не запущено.',
+                        reply_markup=InlineKeyboardMarkup([[
+                            InlineKeyboardButton('⬅️ Вернуться', callback_data='system:refresh')]]))
+                    return
+            return await self._fw_start(q, ctx, login, password,
+                save_msg='✅ Логин/пароль сохранены в config.env' if save else
+                         'ℹ️ Логин/пароль не сохранены')
 
     async def _fw_start(self, q, ctx, login, password, save_msg=''):
-        """Запускает обновление KeeneticOS через ndmc с переданными кредами.
-        Показывает пользователю сообщение о старте.
-        """
-        self._fw_state = None
-
-        header = (
-            '\u2b06\ufe0f <b>Обновление запущено</b>\n\n'
-            'Команда передана ядру KeeneticOS через ndmc.\n'
-            'Роутер начнёт обновление и перезагрузится '
-            'в течение 30–180 секунд.\n'
-            'Не выключайте питание.\n\n'
-        )
-        footer = (
-            '<i>Если через 3 минуты роутер не перезагрузился — '
-            'проверьте вручную: Система → Обновление ПО.</i>\n'
-            '<i>После перезагрузки напишите /start.</i>'
-        )
+        self._clear_fw_form()
+        try:
+            start_firmware_update(login=login or 'admin', password=password)
+        except Exception:
+            log.exception('KeeneticOS update scheduling failed')
+            return await safe_query_edit_text(q, '❌ Не удалось запустить обновление KeeneticOS.',
+                                              parse_mode='HTML')
+        text = ('⬆️ <b>Запрос на обновление отправлен</b>\n\n'
+                'Проверьте состояние в «Система → Обновление ПО». '
+                'Во время обновления не выключайте питание.')
         if save_msg:
-            text = header + save_msg + '\n\n' + footer
-        else:
-            text = header + footer
-
+            text += '\n\n' + save_msg
         try:
             await safe_query_edit_text(q, text, parse_mode='HTML')
-        except Exception as e:
-            log.warning('_fw_start edit failed: %s', e)
-
-        try:
-            start_firmware_update(login=login or 'admin',
-                                  password=password or '')
-            log.info('_fw_start: firmware update scheduled (login=%s)',
-                     login or 'admin')
-        except Exception as e:
-            log.exception('_fw_start: start_firmware_update failed: %s', e)
+        except Exception:
+            log.warning('Could not edit firmware scheduling result')
 RB_MODULES_SYSTEM_MODULE_PY_EOF
 mkdir -p '/opt/router_bot/modules/usque_keenetic'
 echo "  → /opt/router_bot/modules/usque_keenetic/__init__.py"
@@ -21882,8 +23464,13 @@ INSTALL_CMD = (
 )
 
 UNINSTALL_CMD = (
-    'opkg remove '
-    'usque-keenetic 2>&1 || true'
+    '_rb_installed=$(opkg list-installed) || exit $?; '
+    'if printf "%s\\n" "$_rb_installed" | grep -q "^usque-keenetic[[:space:]]"; then '
+    'opkg remove usque-keenetic 2>&1 || exit $?; '
+    '_rb_remaining=$(opkg list-installed) || exit $?; '
+    'if printf "%s\\n" "$_rb_remaining" | grep -q "^usque-keenetic[[:space:]]"; then '
+    'echo "usque-keenetic: package is still installed" >&2; exit 1; fi; '
+    'else echo "usque-keenetic: package already absent"; fi'
 )
 
 SERVICE_START   = '/opt/etc/init.d/S51usque start   2>&1'
@@ -22086,6 +23673,7 @@ class UsqueKeeneticModule(ModuleBase):
         self._last_edit = 0.0
         self._last_action = None
         self._uninstall_opts = {}
+        self._uninstall_open = False
         self._leftovers = []
         self._editing = False
 
@@ -22094,6 +23682,8 @@ class UsqueKeeneticModule(ModuleBase):
         log.info('Usque-keenetic module started')
 
     async def on_leave(self):
+        self._uninstall_open = False
+        self._uninstall_opts = {}
         self._kill()
         self._editing = False
 
@@ -22211,6 +23801,9 @@ class UsqueKeeneticModule(ModuleBase):
 
     async def handle_callback(self, action, q, ctx):
         if action == 'main':
+            self._editing = False
+            self._uninstall_open = False
+            self._uninstall_opts = {}
             await safe_query_answer(q)
             text, kb = self._build_card()
             try:
@@ -22241,6 +23834,12 @@ class UsqueKeeneticModule(ModuleBase):
             await safe_query_answer(q)
             return await self._ask_new_config(q, ctx)
         if action == 'ask:uninstall':
+            if self._running:
+                return await safe_query_answer(q, 'Дождитесь окончания операции', show_alert=True)
+            if not is_installed():
+                return await safe_query_answer(q, 'Модуль не установлен', show_alert=True)
+            self._uninstall_opts = {}
+            self._uninstall_open = True
             await safe_query_answer(q)
             return await self._show_uninstall_menu(q, ctx)
         if action.startswith('opt:'):
@@ -22281,6 +23880,9 @@ class UsqueKeeneticModule(ModuleBase):
             return
         if action.startswith('go:'):
             key = action[3:]
+            if key == 'uninstall':
+                await safe_query_answer(q, 'Откройте меню удаления заново', show_alert=True)
+                return
             await safe_query_answer(q)
             a = ACTIONS.get(key)
             if a:
@@ -22337,6 +23939,7 @@ class UsqueKeeneticModule(ModuleBase):
             import fcntl
             fcntl.fcntl(master, fcntl.F_SETFL, os.O_NONBLOCK)
         except Exception as e: log.warning('nonblock failed: %s', e)
+        wait_status = None
         idle_start = time.time()
         start_time = time.time()
         timeout_total = 180
@@ -22351,8 +23954,9 @@ class UsqueKeeneticModule(ModuleBase):
                     self._buf += b'\n[!] Timeout: process killed\n'
                     break
                 try:
-                    wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                    wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                     if wpid == pid:
+                        wait_status = observed_status
                         self._buf += self._drain_master(master); break
                 except ChildProcessError:
                     self._buf += self._drain_master(master); break
@@ -22363,8 +23967,9 @@ class UsqueKeeneticModule(ModuleBase):
                 except BlockingIOError:
                     if time.time() - idle_start > 2.0:
                         try:
-                            wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                            wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                             if wpid == pid:
+                                wait_status = observed_status
                                 self._buf += self._drain_master(master); break
                         except Exception: pass
                     await asyncio.sleep(0.15); continue
@@ -22381,9 +23986,11 @@ class UsqueKeeneticModule(ModuleBase):
             except Exception: pass
             self._master = None
         try:
-            _, status = os.waitpid(pid, 0)
-            rc = os.waitstatus_to_exitcode(status)
-        except ChildProcessError: rc = 0
+            if wait_status is None:
+                _, wait_status = os.waitpid(pid, 0)
+            rc = os.waitstatus_to_exitcode(wait_status)
+        except ChildProcessError:
+            rc = -1
         except Exception: rc = -1
         self._proc_pid = None
         await self._finish(ctx, self._buf, rc)
@@ -22434,12 +24041,15 @@ class UsqueKeeneticModule(ModuleBase):
                 new_lines.append(ln)
             text = '\n'.join(new_lines).strip()
 
-        offer_start = (
-            self._last_action == 'install'
-            and rc == 0
-            and (is_installed())
-            and not (is_running())
-        )
+        verify_install = rc == 0 and self._last_action == 'install'
+        installed = False
+        if verify_install:
+            try:
+                installed = bool(is_installed())
+            except Exception:
+                log.warning('Could not confirm installation', exc_info=True)
+        unconfirmed = verify_install and not installed
+        offer_start = installed and not is_running()
         self._last_action = None
         icon = '\u2705' if rc == 0 else '\u274c'
 
@@ -22452,8 +24062,14 @@ class UsqueKeeneticModule(ModuleBase):
                 [InlineKeyboardButton('\u23ed Позже',
                                       callback_data='usque_keenetic:main')],
             ])
+        elif unconfirmed:
+            header = '⚠️ <b>Установка не подтверждена</b> (exit code: 0)'
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton('⬅️ Назад', callback_data='usque_keenetic:main')],
+            ])
         elif was_cleanup:
-            header = f'{icon} <b>Остатки удалены</b> (exit code: {rc})'
+            status = 'Остатки удалены' if rc == 0 else 'Не удалось удалить остатки'
+            header = f'{icon} <b>{status}</b> (exit code: {rc})'
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton('\u2b05\ufe0f Назад',
                                       callback_data='usque_keenetic:main')],
@@ -22525,6 +24141,14 @@ class UsqueKeeneticModule(ModuleBase):
             if 'not modified' not in str(e).lower(): raise
 
     async def _handle_opt(self, q, ctx, key):
+        if self._running:
+            return await safe_query_answer(q, 'Дождитесь окончания операции', show_alert=True)
+        if not self._uninstall_open:
+            return await safe_query_answer(q, 'Откройте меню удаления заново', show_alert=True)
+        if key == 'go' and not is_installed():
+            self._uninstall_open = False
+            self._uninstall_opts = {}
+            return await safe_query_answer(q, 'Модуль уже не установлен', show_alert=True)
         if key in self._uninstall_opts:
             toggle_opt(self._uninstall_opts, key)
             state = 'вкл' if self._uninstall_opts[key] else 'выкл'
@@ -22532,6 +24156,8 @@ class UsqueKeeneticModule(ModuleBase):
             await self._show_uninstall_menu(q, ctx)
             return
         if key == 'go':
+            self._uninstall_open = False
+            self._running = True
             await safe_query_answer(q)
             targets = existing_targets(UNINSTALL_TARGETS)
             cmd = collect_uninstall_cmd(targets, self._uninstall_opts, UNINSTALL_CMD)
@@ -22655,13 +24281,15 @@ class UsqueKeeneticModule(ModuleBase):
         except Exception as e: log.warning('send leftovers failed: %s', e)
 
     async def _do_cleanup(self, q, ctx):
+        if self._running:
+            return await safe_query_answer(q, 'Дождитесь окончания операции', show_alert=True)
         if not getattr(self, '_leftovers', None):
             await safe_query_answer(q, 'Нечего удалять', show_alert=True); return
         parts = []
         total = len(self._leftovers)
         for p in self._leftovers:
             safe = p.replace("'", "'\\''")
-            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}'")
+            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}' || exit $?")
         parts.append(f"echo '' ; echo 'Готово: удалено {total} элементов'")
         cmd = ' ; '.join(parts)
         self._leftovers = []
@@ -22695,16 +24323,18 @@ cat > '/opt/router_bot/modules/xkeen/actions.py' << 'RB_MODULES_XKEEN_ACTIONS_PY
 """Действия модуля XKeen."""
 import os
 import subprocess
+from core.utils import confirmed_opkg_remove, staged_shell_install
 
 # Официальные команды
 INSTALL_CMD = (
-    'opkg update && opkg upgrade && '
-    'opkg install curl tar && '
-    'cd /tmp && sh -c "$(curl -sSL '
-    'https://raw.githubusercontent.com/jameszeroX/XKeen/main/install.sh)"'
+    'opkg update && opkg upgrade && opkg install curl tar && '
+    + staged_shell_install('https://raw.githubusercontent.com/jameszeroX/XKeen/main/install.sh', workdir='/tmp')
 )
 
-UNINSTALL_CMD = 'xkeen -remove'
+UNINSTALL_CMD = (
+    'if command -v xkeen >/dev/null 2>&1; then xkeen -remove 2>&1 || exit $?; fi; '
+    + confirmed_opkg_remove('xkeen')
+)
 
 # Команды управления
 CMD_UPDATE_XKEEN = 'xkeen -uk'
@@ -22985,7 +24615,7 @@ import time
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .actions import (
-    ACTIONS, is_installed, get_version, get_service_status, find_xkeen,
+    ACTIONS, is_installed, get_version, get_service_status, find_xkeen, UNINSTALL_CMD,
     UNINSTALL_TARGETS,
     SCAN_PATTERNS,
 )
@@ -23534,7 +25164,7 @@ class XKeenModule(ModuleBase):
         total = len(self._leftovers)
         for p in self._leftovers:
             safe = p.replace("'", "'\\''")
-            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}'")
+            parts.append(f"echo 'Удаляю: {safe}' ; rm -rf '{safe}' || exit $?")
         parts.append(f"echo '' ; echo 'Готово: удалено {total} элементов'")
         cmd = ' ; '.join(parts)
         self._leftovers = []
@@ -23596,41 +25226,44 @@ class XKeenModule(ModuleBase):
             return
 
         if key == 'go':
-            await safe_query_answer(q)
-            targets = existing_targets(UNINSTALL_TARGETS)
-            base_cmd = ('xkeen -remove 2>&1 || true ; '
-                        'opkg remove '
-                        'xkeen 2>&1 || true')
-            cmd = collect_uninstall_cmd(targets, self._uninstall_opts, base_cmd)
-            self._uninstall_opts = {}
-            self._leftovers = []
-
-            self._buf = b''
-            self._last_edit = 0.0
+            if self._running:
+                return await safe_query_answer(q, 'Операция уже выполняется. Дождитесь её завершения.', show_alert=True)
             self._running = True
-            self._last_action = 'uninstall'
-            msg = await ctx.bot.send_message(
-                chat_id=self.chat_id,
-                text='\U0001f5d1 <b>Удаление XKeen</b>\n\n<pre>запуск...</pre>',
-                parse_mode='HTML',
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton('\U0001f6d1 Отменить',
-                                          callback_data='xkeen:kill')],
-                ]),
-            )
-            self._status_msg_id = msg.message_id
-            set_last_msg(self.chat_id, msg.message_id)
+            try:
+                await safe_query_answer(q)
+                targets = existing_targets(UNINSTALL_TARGETS)
+                cmd = collect_uninstall_cmd(targets, self._uninstall_opts, UNINSTALL_CMD)
+                self._uninstall_opts = {}
+                self._leftovers = []
 
-            pid, master = pty.fork()
-            if pid == 0:
-                try:
-                    os.environ['TERM'] = 'dumb'
-                    os.execv('/bin/sh', ['sh', '-c', cmd])
-                except Exception:
-                    os._exit(1)
-            self._proc_pid = pid
-            self._master = master
-            asyncio.create_task(self._reader_loop(ctx, pid, master))
+                self._buf = b''
+                self._last_edit = 0.0
+                self._last_action = 'uninstall'
+                msg = await ctx.bot.send_message(
+                    chat_id=self.chat_id,
+                    text='\U0001f5d1 <b>Удаление XKeen</b>\n\n<pre>запуск...</pre>',
+                    parse_mode='HTML',
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton('\U0001f6d1 Отменить',
+                                              callback_data='xkeen:kill')],
+                    ]),
+                )
+                self._status_msg_id = msg.message_id
+                set_last_msg(self.chat_id, msg.message_id)
+
+                pid, master = pty.fork()
+                if pid == 0:
+                    try:
+                        os.environ['TERM'] = 'dumb'
+                        os.execv('/bin/sh', ['sh', '-c', cmd])
+                    except Exception:
+                        os._exit(1)
+                self._proc_pid = pid
+                self._master = master
+                asyncio.create_task(self._reader_loop(ctx, pid, master))
+            except BaseException:
+                self._running = False
+                raise
             return
 
         await safe_query_answer(q)
@@ -23689,6 +25322,7 @@ class XKeenModule(ModuleBase):
         except Exception as e:
             log.warning('nonblock set failed: %s', e)
 
+        wait_status = None
         idle_start = time.time()
         start_time = time.time()
         timeout_total = 180
@@ -23703,8 +25337,9 @@ class XKeenModule(ModuleBase):
                     self._buf += b'\n[!] Timeout: process killed\n'
                     break
                 try:
-                    wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                    wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                     if wpid == pid:
+                        wait_status = observed_status
                         self._drain_master(master)
                         break
                 except ChildProcessError:
@@ -23719,8 +25354,9 @@ class XKeenModule(ModuleBase):
                 except BlockingIOError:
                     if time.time() - idle_start > 2.0:
                         try:
-                            wpid, _ws = os.waitpid(pid, os.WNOHANG)
+                            wpid, observed_status = os.waitpid(pid, os.WNOHANG)
                             if wpid == pid:
+                                wait_status = observed_status
                                 self._drain_master(master)
                                 break
                         except Exception:
@@ -23750,10 +25386,11 @@ class XKeenModule(ModuleBase):
             self._master = None
 
         try:
-            _, status = os.waitpid(pid, 0)
-            rc = os.waitstatus_to_exitcode(status)
+            if wait_status is None:
+                _, wait_status = os.waitpid(pid, 0)
+            rc = os.waitstatus_to_exitcode(wait_status)
         except ChildProcessError:
-            rc = 0
+            rc = -1
         except Exception:
             rc = -1
         self._proc_pid = None
@@ -23818,12 +25455,15 @@ class XKeenModule(ModuleBase):
                 new_lines.append(ln)
             text = '\n'.join(new_lines).strip()
 
-        offer_start = (
-            self._last_action == 'install'
-            and rc == 0
-            and (get_service_status() != 'unknown')
-            and not (get_service_status() == 'running')
-        )
+        verify_install = rc == 0 and self._last_action == 'install'
+        installed = False
+        if verify_install:
+            try:
+                installed = bool(is_installed())
+            except Exception:
+                log.warning('Could not confirm installation', exc_info=True)
+        unconfirmed = verify_install and not installed
+        offer_start = installed and self._last_action == 'install' and get_service_status() not in ('unknown', 'running')
         self._last_action = None
         icon = '\u2705' if rc == 0 else '\u274c'
 
@@ -23836,8 +25476,14 @@ class XKeenModule(ModuleBase):
                 [InlineKeyboardButton('\u23ed Позже',
                                       callback_data='xkeen:main')],
             ])
+        elif unconfirmed:
+            header = '⚠️ <b>Установка не подтверждена</b> (exit code: 0)'
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton('⬅️ Назад', callback_data='xkeen:main')],
+            ])
         elif was_cleanup:
-            header = f'{icon} <b>Остатки удалены</b> (exit code: {rc})'
+            status = 'Остатки удалены' if rc == 0 else 'Не удалось удалить остатки'
+            header = f'{icon} <b>{status}</b> (exit code: {rc})'
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton('\u2b05\ufe0f Назад',
                                       callback_data='xkeen:main')],
@@ -24426,6 +26072,33 @@ echo ""
 # ROUTERBOT-KEENETIC-TG-STATIC-ROUTES-v2
 cat > /opt/router_bot/telegram_routes_persist.sh << 'RB_KEENETIC_TG_ROUTES_EOF'
 #!/bin/sh
+# Standalone BusyBox ash can dispatch its own ip applet before consulting
+# PATH. Resolve the real external executable and invoke its absolute path,
+# as Python's routing transaction does. No shell applet may substitute for it.
+rb_route_ip() {
+    for _rb_ip_external in /opt/sbin/ip /opt/bin/ip; do
+        if [ -f "$_rb_ip_external" ] && [ -x "$_rb_ip_external" ]; then
+            "$_rb_ip_external" "$@"
+            return $?
+        fi
+    done
+    _rb_ip_path=$PATH:
+    while [ -n "$_rb_ip_path" ]; do
+        _rb_ip_dir=${_rb_ip_path%%:*}
+        _rb_ip_path=${_rb_ip_path#*:}
+        case "$_rb_ip_dir" in
+            /*)
+                if [ -f "$_rb_ip_dir/ip" ] && [ -x "$_rb_ip_dir/ip" ]; then
+                    "$_rb_ip_dir/ip" "$@"
+                    return $?
+                fi
+                ;;
+        esac
+    done
+    echo 'Router Bot: ip executable not found on absolute PATH' >&2
+    return 127
+}
+
 # Telegram routes for the VPN interface SELECTED by the user during Router Bot installation.
 # Keenetic-managed interfaces: persistent ndmc routes, saved to KeeneticOS configuration.
 # All selected VPN types: reconcile active kernel routes on router network events.
@@ -24463,7 +26136,7 @@ fi
 
 # Detect current tunnel IPv4 (do not rely on a stale VPN_SRC from old config).
 if [ "$USE_VPN" = yes ]; then
-    _live_src=$(ip -4 -o addr show dev "$VPN_IF" 2>/dev/null | awk '$3=="inet" {split($4,a,"/"); print a[1]; exit}')
+    _live_src=$(rb_route_ip -4 -o addr show dev "$VPN_IF" 2>/dev/null | awk '$3=="inet" {split($4,a,"/"); print a[1]; exit}')
     [ -n "$_live_src" ] && VPN_SRC=$_live_src
     case "$VPN_SRC" in *[!0-9.]*|'') echo "Telegram: нет IPv4 на выбранном $VPN_IF"; exit 1 ;; esac
 fi
@@ -24634,118 +26307,40 @@ ndm_remove_exact() {
 }
 
 policy_routes() {
-    # Stable preference numbers for all supported Telegram destinations.
-    printf '%s\n' '149.154.166.110/32|2000|149.154.166.110' \
-        '149.154.160.0/20|2001|149.154.160.1' \
-        '91.108.4.0/22|2002|91.108.4.1'
+    printf '%s\n' "149.154.166.110/32|$POLICY_PREF|149.154.166.110" \
+        "149.154.160.0/20|$((POLICY_PREF+1))|149.154.160.1" \
+        "91.108.4.0/22|$((POLICY_PREF+2))|91.108.4.1"
 }
 
 policy_rule_exists() {
-    # Check the exact owned rule, not any rule at the same preference.
-    ip -4 rule show 2>/dev/null | awk -v p="$1" -v n="$2" -v tab="$POLICY_TABLE" '
+    rb_route_ip -4 rule show 2>/dev/null | awk -v p="$1" -v n="$2" -v tab="$POLICY_TABLE" '
         $1 == p ":" {
-            found = 0; matchto = 0; matchtab = 0
-            for (i=1;i<=NF;i++) {
-                if ($i == "to" && ($(i+1) == n || (n ~ /\/32$/ && $(i+1) == substr(n, 1, length(n)-3)))) matchto = 1
-                if ($i == "lookup" && $(i+1) == tab) matchtab = 1
-            }
-            if (matchto && matchtab) found = 1
+            count++
+            canonical_to = ($5 == n || (n ~ /\/32$/ && $5 == substr(n, 1, length(n)-3)))
+            if (NF == 7 && $2 == "from" && $3 == "all" && $4 == "to" &&
+                canonical_to && $6 == "lookup" && $7 == tab) owned++
         }
-        END {exit !found}'
+        END {exit !(count == 1 && owned == 1)}'
 }
 
+# The local planner and transaction share one IPv4 snapshot model.
+policy_ctl() {
+    _journal=''
+    [ -z "${RB_ROUTE_TXN_MARKER:-}" ] || _journal="${RB_ROUTE_TXN_MARKER}.linux.json"
+    /opt/bin/python3 /opt/router_bot/core/tg_policy_txn.py apply "$POLICY_STATE" "$_journal" "$1" "$2"
+}
 policy_preflight() {
-    _rules=$(ip -4 rule show 2>/dev/null) || return 1
-    _table=$(ip -4 route show table "$POLICY_TABLE" 2>/dev/null) || _table=''  # absent table
-    if [ ! -f "$POLICY_STATE" ] && [ -n "$_table" ]; then
-        echo "⚠️ Таблица $POLICY_TABLE уже занята, ничего не меняю"
-        return 1
-    fi
-    if [ -f "$POLICY_STATE" ] && [ "$(head -n 1 "$POLICY_STATE")" != 'routerbot-telegram-policy-v1' ]; then
-        echo '⚠️ Маркер таблицы Telegram неизвестен, ничего не меняю'
-        return 1
-    fi
-    # Do not insert before fwmark rules: that would override HydraRoute policy.
-    if printf '%s\n' "$_rules" | awk '
-        /fwmark/ {
-            split($1, a, ":")
-            if (a[1] ~ /^[0-9]+$/ && a[1] >= 2000) bad=1
-        }
-        END {exit !bad}'; then
-        echo '⚠️ Найден fwmark приоритетом 2000 или ниже: автоматическое правило небезопасно'
-        return 1
-    fi
-    if printf '%s\n' "$_rules" | awk -v tab="$POLICY_TABLE" '
-        {for(i=1;i<NF;i++) if($i=="lookup" && $(i+1)==tab) {
-            if($1 != "2000:" && $1 != "2001:" && $1 != "2002:") bad=1
-        }} END{exit !bad}'; then
-        echo "⚠️ Таблица $POLICY_TABLE используется посторонним правилом"
-        return 1
-    fi
-    for _entry in $(policy_routes); do
-        _net=${_entry%%|*}; _rem=${_entry#*|}; _pref=${_rem%%|*}
-        _existing=$(printf '%s\n' "$_rules" | awk -v p="$_pref:" '$1 == p')
-        if [ -n "$_existing" ] && ! policy_rule_exists "$_pref" "$_net"; then
-            echo "⚠️ Приоритет $_pref занят чужим правилом, ничего не меняю"
-            return 1
-        fi
-    done
-    # If owned table exists, it must contain ONLY our three networks.
-    if [ -n "$_table" ] && ! printf '%s\n' "$_table" | awk '
-        NF && $1 != "149.154.166.110" && $1 != "149.154.166.110/32" &&
-              $1 != "149.154.160.0/20" && $1 != "91.108.4.0/22" {bad=1}
-        END {exit bad}'; then
-        echo "⚠️ В таблице $POLICY_TABLE есть посторонние маршруты"
-        return 1
-    fi
-    return 0
+    POLICY_PREF=$(/opt/bin/python3 /opt/router_bot/core/tg_policy_txn.py plan "$POLICY_STATE" '') || return 1
 }
-
 policy_enable() {
-    policy_preflight || return 1
-    if [ "$ACTION" = status ]; then
-        return 0
-    fi
-    mkdir -p /opt/router_bot/data || return 1
-    # Write ownership marker BEFORE making changes; interrupted setup can be
-    # safely reconciled by a later repair hook.
-    if [ ! -f "$POLICY_STATE" ]; then
-        printf 'routerbot-telegram-policy-v1\n' > "$POLICY_STATE" || return 1
-        chmod 600 "$POLICY_STATE" || return 1
-    fi
-    for _entry in $(policy_routes); do
-        _net=${_entry%%|*}; _rem=${_entry#*|}; _pref=${_rem%%|*}
-        ip -4 route replace "$_net" dev "$VPN_IF" src "$VPN_SRC" \
-            table "$POLICY_TABLE" >/dev/null 2>&1 || {
-            echo "⚠️ Не удалось настроить $_net в таблице $POLICY_TABLE"
-            return 1
-        }
-    done
-    for _entry in $(policy_routes); do
-        _net=${_entry%%|*}; _rem=${_entry#*|}; _pref=${_rem%%|*}
-        if ! policy_rule_exists "$_pref" "$_net"; then
-            ip -4 rule add pref "$_pref" to "$_net" lookup "$POLICY_TABLE" \
-                2>/dev/null || policy_rule_exists "$_pref" "$_net" || {
-                echo "⚠️ Не удалось создать правило $_pref для $_net"
-                return 1
-            }
-        fi
-    done
-    return 0
+    POLICY_PREF=$(policy_ctl "$VPN_IF" "$VPN_SRC") || return 1
+    [ "$ACTION" = repair ] || [ "$ACTION" = fallback-repair ] || \
+        echo "✓ Приоритеты Telegram: $POLICY_PREF–$((POLICY_PREF+2))"
 }
-
 policy_disable() {
-    # Clean up ONLY our own rules, after an explicit USE_VPN=no change.
-    [ -f "$POLICY_STATE" ] || return 0
-    [ "$(head -n 1 "$POLICY_STATE")" = 'routerbot-telegram-policy-v1' ] || return 1
-    for _entry in $(policy_routes); do
-        _net=${_entry%%|*}; _rem=${_entry#*|}; _pref=${_rem%%|*}
-        if policy_rule_exists "$_pref" "$_net"; then
-            ip -4 rule del pref "$_pref" to "$_net" lookup "$POLICY_TABLE" || return 1
-        fi
-        ip -4 route del "$_net" table "$POLICY_TABLE" >/dev/null 2>&1 || true
-    done
-    rm -f "$POLICY_STATE"
+    _journal=''
+    [ -z "${RB_ROUTE_TXN_MARKER:-}" ] || _journal="${RB_ROUTE_TXN_MARKER}.linux.json"
+    /opt/bin/python3 /opt/router_bot/core/tg_policy_txn.py disable "$POLICY_STATE" "$_journal"
 }
 
 if [ "$USE_VPN" != yes ]; then
@@ -24754,60 +26349,27 @@ if [ "$USE_VPN" != yes ]; then
 fi
 
 repair_linux_routes() {
-    _failed=0
-    _kernel_before=$(ip -4 route show table main 2>/dev/null) || {
-        echo '⚠️ Не удалось прочитать Linux main'; return 1;
-    }
-    for _entry in $TG_NETS; do
-        _dst=${_entry%%|*}; _rem=${_entry#*|}; _prefix=${_rem%%|*}
-        _net="$_dst/$_prefix"
-        _existing=$(printf '%s\n' "$_kernel_before" |
-            awk -v net="$_net" -v dst="$_dst" '$1==net || $1==dst')
-        if [ -n "$_existing" ]; then
-            # Older versions treated ANY foreign route as a fatal error,
-            # even if a valid selected route existed with a higher metric.
-            if printf '%s\n' "$_existing" | awk -v dev="$VPN_IF" '
-                {ok=0; for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==dev) ok=1;
-                 if(!ok)other=1} END{exit !other}'; then
-                echo "· $_net: Linux main содержит маршрут другого VPN; сохраняю его"
-            fi
-            continue
-        fi
-        if [ "$ACTION" = status ]; then
-            echo "· $_net отсутствует в Linux main"
-            continue
-        fi
-        if ip -4 route add "$_net" dev "$VPN_IF" src "$VPN_SRC" table main 2>/dev/null; then
-            echo "✓ Добавлен маршрут Linux main: $_net через $VPN_IF"
-        else
-            echo "⚠️ Не удалось добавить $_net в Linux main"
-            _failed=1
-        fi
-    done
-    if [ "$ACTION" = status ]; then
-        for _entry in $(policy_routes); do
-            _net=${_entry%%|*}; _rem=${_entry#*|}; _pref=${_rem%%|*}
-            policy_rule_exists "$_pref" "$_net" || {
-                echo "· $_net: правило Router Bot $_pref не найдено"
-            }
-        done
-    else
-        policy_enable || _failed=1
+    if [ "$ACTION" != status ]; then
+        policy_enable
+        return $?
     fi
+    policy_preflight || return 1
+    _failed=0
     for _entry in $(policy_routes); do
         _net=${_entry%%|*}; _rem=${_entry#*|}; _pref=${_rem%%|*}; _probe=${_rem#*|}
-        _actual=$(ip -4 route get "$_probe" 2>/dev/null | head -1)
+        policy_rule_exists "$_pref" "$_net" || echo "· $_net: правило Router Bot $_pref не найдено"
+        _actual=$(rb_route_ip -4 route get "$_probe" 2>/dev/null | head -1)
         case " $_actual " in
-            *" dev $VPN_IF "*)
-                [ "$ACTION" = repair ] || [ "$ACTION" = fallback-repair ] || \
-                    echo "✓ $_net: фактический выход через $VPN_IF" ;;
-            *)
-                echo "⚠️ $_net: фактический маршрут не через $VPN_IF: ${_actual:-нет маршрута}"
-                _failed=1 ;;
+            *" dev $VPN_IF "*) echo "✓ $_net: фактический выход через $VPN_IF" ;;
+            *) echo "⚠️ $_net: выход не через $VPN_IF"; _failed=1 ;;
         esac
     done
     return "$_failed"
 }
+
+if [ "$ACTION" = apply ]; then
+    policy_preflight || exit 1
+fi
 
 if [ "$ACTION" = repair ] || [ "$ACTION" = fallback-repair ]; then
     repair_linux_routes
@@ -25106,6 +26668,10 @@ RB_LEGACY_CLEANUP_EOF
 chmod 755 /opt/router_bot/cleanup_legacy.sh
 # Manifest of generated Router Bot-owned files. Unlisted files are user-owned.
 cat > /opt/router_bot/managed_files.list <<'RB_MANAGED_FILES_EOF'
+/opt/router_bot/core/card_cleanup.py
+/opt/router_bot/core/tg_pref_selector.py
+/opt/router_bot/core/tg_pref_snapshot.py
+/opt/router_bot/core/tg_policy_txn.py
 /opt/router_bot/cleanup_legacy.sh
 /opt/router_bot/core/__init__.py
 /opt/router_bot/core/config.py
