@@ -1,7 +1,7 @@
 #!/bin/sh
 set -e
 
-SETUP_VERSION="0.0.10-20"
+SETUP_VERSION="0.0.10-21"
 VERSION_FILE="/opt/router_bot/VERSION"
 # Не допускаем параллельной записи файлов двумя установщиками.
 _RB_INSTALL_LOCK=/opt/tmp/routerbot-install.lock
@@ -3390,7 +3390,8 @@ import re
 NETS = tuple(map(IPv4Network, ("149.154.166.110/32", "149.154.160.0/20", "91.108.4.0/22")))
 TABLE = "22097"
 FLOOR = 2000
-CEILING = 2152  # retain the v18 ordering before its documented source-policy range
+CEILING = 2152  # keep automatic allocations in the existing safe range
+MAIN_PRIORITY = 32766
 PRIORITY = re.compile(r"([0-9]+):\s+(.+)")
 LOOKUP = re.compile(r"from all(?: to (\S+))? lookup ([a-zA-Z0-9_.-]+)")
 
@@ -3439,12 +3440,13 @@ def choose(rules_text, table_reader, *, owned_base=None):
     used = Counter(p for p, _, _ in rules)
     owned = set()
     floor = max([FLOOR] + [p + 1 for p, body, _ in rules if "fwmark" in body.split()])
-    ceiling = min([CEILING] + [
+    limit = MAIN_PRIORITY if type(owned_base) is int and owned_base + 2 >= CEILING else CEILING
+    ceiling = min([limit] + [
         p for p, body, _ in rules
         if p >= FLOOR and body.startswith("from ") and not body.startswith("from all ")
         and "fwmark" not in body.split()
     ])
-    if owned_base is not None and (type(owned_base) is not int or not FLOOR <= owned_base <= CEILING-3):
+    if owned_base is not None and (type(owned_base) is not int or not FLOOR <= owned_base <= MAIN_PRIORITY-3):
         raise ValueError("invalid saved Telegram priority")
     table_routes = list(destinations(table_reader(TABLE)))
     if table_routes and (owned_base is None or any(n not in NETS for n in table_routes)
@@ -3500,21 +3502,59 @@ cat > '/opt/router_bot/core/tg_pref_snapshot.py' << 'RB_LOCAL_TG_PREF_SNAPSHOT_P
 """Read-only iproute2 adapter around the local Telegram priority selector."""
 import os
 from pathlib import Path
-import os
+from ipaddress import IPv4Address
 import re
 import shutil
 import subprocess
 import sys
-from tg_pref_selector import NETS, net, choose
+from tg_pref_selector import FLOOR, MAIN_PRIORITY, NETS, TABLE, net, choose, rules_from
 
 
-def read_owner_state(path):
+def legacy_base(path, rules_text, table_reader):
+    # v1 itself carries no priority. Outside the historical block require
+    # agreement between saved config, a complete rule triplet and link routes.
+    refs = [(p, body, m) for p, body, m in rules_from(rules_text)
+            if re.search(rf"(?:^|\s)(?:lookup|table) {TABLE}(?:\s|$)", body)]
+    if not any(not FLOOR <= p < FLOOR+3 for p, _, _ in refs):
+        return FLOOR
+    try:
+        config = Path(path).parent.parent / "config.env"
+        keys = [line for line in config.read_text(encoding="utf-8").splitlines()
+                if re.match(r"^\s*TG_POLICY_PREF\s*=", line)]
+    except FileNotFoundError:
+        keys = []
+    m = re.fullmatch(r"""TG_POLICY_PREF=['"]?([1-9][0-9]{0,4})['"]?""", keys[0]) if len(keys)==1 else None
+    if not m or keys[0].split("=",1)[1] not in (m[1], "'" + m[1] + "'", '"' + m[1] + '"'):
+        raise ValueError("Маркер Telegram v1: нет однозначного TG_POLICY_PREF в сохранённой конфигурации")
+    base = int(m[1])
+    if not FLOOR <= base <= MAIN_PRIORITY-3 or len(refs)!=len(NETS):
+        raise ValueError("Маркер Telegram v1: неподтверждённый диапазон приоритетов")
+    actual = sorted(refs, key=lambda row: row[0])
+    for i, (p, _, rule) in enumerate(actual):
+        if p!=base+i or rule is None or rule[1] is None or rule[2]!=TABLE or net(rule[1])!=NETS[i]:
+            raise ValueError("Маркер Telegram v1: правила не совпадают с TG_POLICY_PREF")
+    routes, endpoints = set(), set()
+    for row in table_reader(TABLE).splitlines():
+        if not row.strip():
+            continue
+        match = re.fullmatch(r"(\S+) dev ([a-zA-Z0-9_.:-]{1,15})(?: scope link)? src ([\d.]+)",
+                             " ".join(row.split()))
+        if not match or net(match[1]) not in NETS or net(match[1]) in routes:
+            raise ValueError("Маркер Telegram v1: посторонний или неоднозначный маршрут в таблице 22097")
+        routes.add(net(match[1]))
+        endpoints.add((match[2], IPv4Address(match[3])))
+    if routes!=set(NETS) or len(endpoints)!=1:
+        raise ValueError("Маркер Telegram v1: неполные маршруты или разные интерфейсы в таблице 22097")
+    return base
+
+
+def read_owner_state(path, rules_text, table_reader):
     try:
         lines = Path(path).read_text(encoding="ascii").splitlines()
     except FileNotFoundError:
         return None, {}
     if lines == ["routerbot-telegram-policy-v1"]:
-        return 2000, {}
+        return legacy_base(path, rules_text, table_reader), {}
     if len(lines) >= 2 and re.fullmatch(r"[1-9][0-9]{0,4}",lines[1]):
         if len(lines) == 2 and lines[0] == "routerbot-telegram-policy-v2":
             return int(lines[1]), {}
@@ -3533,9 +3573,6 @@ def read_owner_state(path):
                 return int(lines[1]), routes
     raise ValueError("unrecognized Telegram policy owner marker")
 
-
-def read_owner(path):
-    return read_owner_state(path)[0]
 
 def routing_ip():
     for path in ("/opt/sbin/ip", "/opt/bin/ip"):
@@ -3559,9 +3596,11 @@ def read_current(owner_path, ip=None):
                 return ""
         raise ValueError("failed to read IPv4 policy snapshot")
 
-    owner = read_owner(owner_path)
-    return choose(snapshot("rule","show"),lambda name: snapshot(
-        "route","show","table",name,accept_absent=(name=="22097")),owned_base=owner)
+    rules = snapshot("rule","show")
+    def table(name):
+        return snapshot("route","show","table",name,accept_absent=(name==TABLE))
+    owner, _ = read_owner_state(owner_path, rules, table)
+    return choose(rules,table,owned_base=owner)
 
 
 if __name__ == "__main__":
@@ -3587,7 +3626,7 @@ import sys
 import tempfile
 
 from tg_pref_selector import NETS, TABLE, choose, net, rules_from
-from tg_pref_snapshot import read_owner, read_owner_state, routing_ip
+from tg_pref_snapshot import read_owner_state, routing_ip
 
 ABSENT = (["Error: ipv4: FIB table does not exist.", "Dump terminated"],
           ["RTNETLINK answers: No such file or directory", "Dump terminated"])
@@ -3659,9 +3698,10 @@ class Transaction:
         return self.ip("route","show","table",name)
 
     def plan(self, owner=None, prospective=False):
+        rules=self.snapshot()
         if not prospective:
-            owner=read_owner(self.owner)
-        return choose(self.snapshot(),self.table,owned_base=owner)
+            owner,_=read_owner_state(self.owner,rules,self.table)
+        return choose(rules,self.table,owned_base=owner)
 
     def rule_rows(self,p):
         return [(body,m) for pref,body,m in rules_from(self.snapshot()) if pref==p]
@@ -3751,9 +3791,10 @@ class Transaction:
             raise ValueError("invalid selected interface")
         wanted=(dev,str(IPv4Address(src)))
         with self.locked():
-            base=self.plan()
+            rules=self.snapshot()
+            owned,prior_main=read_owner_state(self.owner,rules,self.table)
+            base=choose(rules,self.table,owned_base=owned)
             marker=self.owner_text()
-            _, prior_main=read_owner_state(self.owner)
             main_owned={}
             start=len(self.undo)
             try:
@@ -3811,14 +3852,15 @@ class Transaction:
 
     def disable(self):
         with self.locked():
-            base, main_owned=read_owner_state(self.owner)
+            rules=self.snapshot()
+            base, main_owned=read_owner_state(self.owner,rules,self.table)
             if base is None:
                 return
             marker=self.owner_text()
             # Cleanup needs structural ownership, not a routable policy.
             # Keep all occupants of our slots and references to our table;
             # ignore unrelated earlier/later precedence only during disable.
-            relevant=[f"{p}: {body}" for p,body,_ in rules_from(self.snapshot())
+            relevant=[f"{p}: {body}" for p,body,_ in rules_from(rules)
                       if base<=p<base+3 or re.search(rf"(?:^|\s)(?:lookup|table) {TABLE}(?:\s|$)",body)]
             choose("\n".join(relevant+["32766: from all lookup main"]),self.table,owned_base=base)
             start=len(self.undo)
@@ -5580,7 +5622,7 @@ set -e
 # This embedded installer must be launched by the full self-contained setup.
 # Running it alone cannot snapshot and roll back KeeneticOS static routes.
 if [ -z "${RB_ROUTE_TXN_MARKER:-}" ] || [ -z "${RB_ROUTE_TARGET:-}" ]; then
-    echo '❌ Нет транзакции маршрутов: запустите полный router_bot_setup.sh (0.0.10-20), а не /opt/router_bot/install.sh.'
+    echo '❌ Нет транзакции маршрутов: запустите полный router_bot_setup.sh (0.0.10-21), а не /opt/router_bot/install.sh.'
     exit 1
 fi
 if [ ! -d "${RB_ROUTE_TXN_MARKER%/*}" ] || [ ! -w "${RB_ROUTE_TXN_MARKER%/*}" ]; then
