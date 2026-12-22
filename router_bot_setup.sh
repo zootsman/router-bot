@@ -1,7 +1,7 @@
 #!/bin/sh
 set -e
 
-SETUP_VERSION="0.0.10-21"
+SETUP_VERSION="0.0.10-22"
 VERSION_FILE="/opt/router_bot/VERSION"
 # Не допускаем параллельной записи файлов двумя установщиками.
 _RB_INSTALL_LOCK=/opt/tmp/routerbot-install.lock
@@ -3429,7 +3429,7 @@ def rules_from(text):
     return rules
 
 
-def choose(rules_text, table_reader, *, owned_base=None):
+def choose(rules_text, table_reader, *, owned_base=None, retain_existing=True):
     """Return a free/reusable base, or fail closed.
 
     The caller supplies trustworthy IPv4 snapshots and a validated owner
@@ -3440,8 +3440,9 @@ def choose(rules_text, table_reader, *, owned_base=None):
     used = Counter(p for p, _, _ in rules)
     owned = set()
     floor = max([FLOOR] + [p + 1 for p, body, _ in rules if "fwmark" in body.split()])
-    limit = MAIN_PRIORITY if type(owned_base) is int and owned_base + 2 >= CEILING else CEILING
-    ceiling = min([limit] + [
+    retaining = retain_existing and owned_base is not None
+    # The source-rule ceiling controls new allocations, not a validated owner.
+    ceiling = MAIN_PRIORITY if retaining else min([CEILING] + [
         p for p, body, _ in rules
         if p >= FLOOR and body.startswith("from ") and not body.startswith("from all ")
         and "fwmark" not in body.split()
@@ -3483,6 +3484,13 @@ def choose(rules_text, table_reader, *, owned_base=None):
             )
             # Zero-mark and zero-mask selectors can match unmarked commands.
             if mark and (int(mark[1], 16) & int(mark[2] or "0xffffffff", 16)) != 0:
+                continue
+        if retaining:
+            source_rule = re.fullmatch(r"from (\S+) lookup [a-zA-Z0-9_.-]+", body)
+            if source_rule and int(net(source_rule[1]).network_address) != 0:
+                # Preserve existing source-bound routing. A source prefix excluding zero
+                # cannot match the unbound Telegram lookup; apply()
+                # still verifies the actual route and table after any writes.
                 continue
         if not m:
             raise ValueError(f"unmodeled earlier IPv4 policy at {p}")
@@ -3697,11 +3705,11 @@ class Transaction:
     def table(self,name):
         return self.ip("route","show","table",name)
 
-    def plan(self, owner=None, prospective=False):
+    def plan(self, owner=None, prospective=False, *, retain_existing=True):
         rules=self.snapshot()
         if not prospective:
             owner,_=read_owner_state(self.owner,rules,self.table)
-        return choose(rules,self.table,owned_base=owner)
+        return choose(rules,self.table,owned_base=owner,retain_existing=retain_existing)
 
     def rule_rows(self,p):
         return [(body,m) for pref,body,m in rules_from(self.snapshot()) if pref==p]
@@ -3801,7 +3809,7 @@ class Transaction:
                 for prefix in NETS:
                     # Re-evaluate the exact prospective block to catch movement
                     # after preflight, without adopting a foreign selection.
-                    if self.plan(base,prospective=True)!=base:
+                    if self.plan(base,prospective=True,retain_existing=owned is not None)!=base:
                         raise ValueError("selected priority block changed")
                     rows=self.route_rows(TABLE,prefix)
                     if len(rows)>1:
@@ -3811,7 +3819,7 @@ class Transaction:
                         self.write_route(prefix,TABLE,wanted,old)
                         self.record(["route",TABLE,str(prefix),old,wanted])
                 for i,prefix in enumerate(NETS):
-                    self.plan(base,prospective=True)
+                    self.plan(base,prospective=True,retain_existing=owned is not None)
                     p=base+i
                     if not self.exact_rule(p,prefix):
                         self.write_rule(p,prefix,True)
@@ -3830,7 +3838,7 @@ class Transaction:
                         main_owned[prefix]=rows[0]
                     elif rows==[prior_main.get(prefix)]:
                         main_owned[prefix]=rows[0]
-                self.plan(base,prospective=True)
+                self.plan(base,prospective=True,retain_existing=owned is not None)
                 for target in ("149.154.166.110","149.154.160.1","91.108.4.1"):
                     reply=self.ip("route","get",target).splitlines()
                     words=reply[0].split() if reply else []
@@ -5853,6 +5861,7 @@ rb_test_persistent() {
             return 1
         fi
     fi
+    rb_test_cleanup || return 1
     if [ "$USE_VPN" = yes ]; then
         echo "→ Закрепляю маршрут Telegram через $VPN_IF..."
         [ -z "${RB_ROUTE_TXN_MARKER:-}" ] || : > "$RB_ROUTE_TXN_MARKER" || return 1
@@ -5862,7 +5871,6 @@ rb_test_persistent() {
             return 1
         fi
     fi
-    rb_test_cleanup || return 1
     if [ "$USE_VPN" = yes ]; then
         for _ip in 149.154.166.110 149.154.160.1 91.108.4.1; do
             rb_check_route "$_ip" "$VPN_IF" || return 1
@@ -25627,7 +25635,6 @@ cat > '/opt/router_bot/uninstall.sh' << 'RB_UNINSTALL_SH_EOF'
 BASE_DIR="/opt/router_bot"
 LOG_DIR="/opt/var/log"
 INIT_DIR="/opt/etc/init.d"
-CRON_FILE="/opt/etc/crontab"
 
 if [ "$(id -u)" != "0" ]; then
     echo "❌ Запустите от имени root"
@@ -25929,11 +25936,43 @@ fi
 
 # ============ 1. Бот (ТОЛЬКО если DO_BOT=1) ============
 if [ "$DO_BOT" = "1" ]; then
-    # 1.1 Снимаем cron healthcheck ДО остановки S98, чтобы S99routerbot_health
-    #     не дёрнул S98 restart посреди удаления.
-    if [ -f "$CRON_FILE" ] && grep -q "S99routerbot_health" "$CRON_FILE"; then
-        grep -v "S99routerbot_health" "$CRON_FILE" > "${CRON_FILE}.tmp" 2>/dev/null || true
-        mv "${CRON_FILE}.tmp" "$CRON_FILE" 2>/dev/null || true
+    # Remove only the two jobs installed by ensure_init.sh, before stopping the bot.
+    _cron_changed=0
+    _cron_files="/opt/var/spool/cron/crontabs/root /opt/etc/crontabs/root /opt/etc/crontab"
+    for _cf in $_cron_files; do
+        if [ -L "$_cf" ]; then
+            echo "Не удалось очистить $_cf: символическая ссылка"; exit 1
+        fi
+    done
+    for _cf in $_cron_files; do
+        [ -f "$_cf" ] || continue
+        _cron_tmp=$(mktemp "$_cf.routerbot.XXXXXX") || { echo "Не удалось очистить $_cf"; exit 1; }
+        if ! cp -p "$_cf" "$_cron_tmp" || ! awk '
+            $1 == "*" && $2 == "*" && $3 == "*" && $4 == "*" && $5 == "*" &&
+                NF == 6 && $6 == "/opt/etc/init.d/S99routerbot_health" { next }
+            $1 == "17" && $2 == "3" && $3 == "*" && $4 == "*" && $5 == "*" &&
+                $6 ~ /(^|\/)logrotate$/ && $7 == "-s" &&
+                $8 == "/opt/var/run/routerbot-logrotate.status" &&
+                $9 == "/opt/etc/logrotate.d/router_bot" &&
+                $10 == ">/dev/null" && $11 == "2>&1" && NF == 11 { next }
+            { print }
+        ' "$_cf" > "$_cron_tmp"; then
+            rm -f "$_cron_tmp"
+            echo "Не удалось очистить $_cf"; exit 1
+        fi
+        if cmp -s "$_cf" "$_cron_tmp"; then
+            rm -f "$_cron_tmp"
+        elif mv -f "$_cron_tmp" "$_cf"; then
+            _cron_changed=1
+        else
+            rm -f "$_cron_tmp"
+            echo "Не удалось очистить $_cf"; exit 1
+        fi
+    done
+    if [ "$_cron_changed" = "1" ] && [ -x /opt/etc/init.d/S10cron ] &&
+       pidof crond >/dev/null 2>&1; then
+        /opt/etc/init.d/S10cron restart >/dev/null 2>&1 ||
+            { echo "Не удалось перечитать cron; перезапустите его перед повторным удалением"; exit 1; }
     fi
 
     # 1.2 S98 stop — теперь (после фикса kill_all_routerbot) не трогает flashkeen.
@@ -26043,10 +26082,6 @@ fi
 # ============ 6. Бот: файлы, init-скрипты, ip-правила ============
 if [ "$DO_BOT" = "1" ]; then
     echo ""; echo "→ Удаляю бота и системные скрипты..."
-    if [ -f "$CRON_FILE" ]; then
-        grep -v "S99routerbot_health" "$CRON_FILE" > "${CRON_FILE}.tmp" 2>/dev/null || true
-        mv "${CRON_FILE}.tmp" "$CRON_FILE" 2>/dev/null || true
-    fi
     CONF="$BASE_DIR/config.env"
     # config.env — пользовательский файл. Не source'им его при удалении:
     # иначе посторонняя shell-строка внутри конфига могла бы выполниться от root.
@@ -26064,9 +26099,15 @@ if [ "$DO_BOT" = "1" ]; then
         rm -f "/opt/etc/ndm/$_hd/95-routerbot-telegram-routes.sh"
     done
     rm -f "$INIT_DIR/S98routerbot" "$INIT_DIR/S97tgroutes" "$INIT_DIR/S99routerbot_health"
+    if [ -f "$BASE_DIR/core/rb" ] && [ -f /opt/bin/rb ] &&
+       [ ! -L /opt/bin/rb ] && cmp -s "$BASE_DIR/core/rb" /opt/bin/rb; then
+        rm -f /opt/bin/rb
+    fi
+    rm -f /opt/var/run/routerbot-logrotate.status
     rm -f /opt/bin/routerbot_wrapper.sh
     rm -f /opt/etc/logrotate.d/router_bot
-    rm -f /var/run/routerbot.pid /var/run/routerbot.fail /var/run/routerbot.giveup
+    rm -f /var/run/routerbot.pid /var/run/routerbot.fail /var/run/routerbot.giveup \
+          /var/run/routerbot.ready /var/run/routerbot.telegram_health
     rm -rf "$BASE_DIR"
     rm -f "$LOG_DIR"/router_bot.log*
     rm -f "$LOG_DIR"/self_update.log
